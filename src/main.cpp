@@ -1,15 +1,12 @@
 #include <Arduino.h>
 #include <M5Unified.h>
-#include <M5_RoverC.h>
 #include <WiFi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <math.h>
+#include "robot_hal.h"
 #include "web_ui.h"
 
-// Wi-Fi Access Point configuration
-static const char* AP_SSID = "RoverC-Pro";
-static const char* AP_PASS = "rover1234";
 static const byte DNS_PORT = 53;
 
 // Timing & safety constants
@@ -19,26 +16,27 @@ static const uint32_t AUTO_TURN_TIMEOUT_MS = 3500;
 static const float TILT_LIMIT_DEG = 42.0f;       // Tip-over threshold
 static const float IMPACT_JERK_G = 1.85f;        // Collision delta-accel threshold
 
-M5_RoverC roverc;
 WebServer server(80);
 DNSServer dnsServer;
 
-// Drive & servo state (user-requested)
+// Drive, servo & LED state
 static int8_t curX = 0;
 static int8_t curY = 0;
 static int8_t curZ = 0;
-static int8_t outZ = 0;  // Actual Z sent to motors (includes heading hold / auto-turn)
+static int8_t outZ = 0;
 static uint8_t servoAngles[2] = {90, 90};
+static uint32_t ledColors[2] = {0x001828, 0x001828};
+static uint8_t ledPresetIdx = 0;
 static uint32_t lastDriveMs = 0;
 static uint32_t lastScreenMs = 0;
 static bool gripperClosed = true;
-static bool roverConnected = false;
+static bool baseConnected = false;
 
 // IMU state & calibration
 static bool imuReady = false;
 static float gyroBiasX = 0.0f, gyroBiasY = 0.0f, gyroBiasZ = 0.0f;
-static float upX = 0.0f, upY = 1.0f, upZ = 0.0f;
-static float prevAx = 0.0f, prevAy = 1.0f, prevAz = 0.0f;
+static float upX = 0.0f, upY = 0.0f, upZ = 1.0f;
+static float prevAx = 0.0f, prevAy = 0.0f, prevAz = 1.0f;
 static float headingDeg = 0.0f;   // 0..360, clockwise positive
 static float yawRateCW = 0.0f;    // deg/s, clockwise positive
 static float pitchDeg = 0.0f;
@@ -78,8 +76,7 @@ static float wrap180(float deg) {
 
 static void sendMotorsRaw(int8_t x, int8_t y, int8_t z) {
     outZ = z;
-    // M5_RoverC treats positive Z as CCW (left); negate so +Z = spin right, -Z = spin left
-    roverc.setSpeed(x, y, static_cast<int8_t>(-z));
+    robotSetSpeed(x, y, z);
 }
 
 static void emergencyStop(bool clearSafety = false) {
@@ -150,7 +147,7 @@ static void calibrateImu() {
         upY = avgAy / mag;
         upZ = avgAz / mag;
     } else {
-        upX = 0.0f; upY = 1.0f; upZ = 0.0f;
+        upX = 0.0f; upY = 0.0f; upZ = 1.0f;
     }
     prevAx = avgAx;
     prevAy = avgAy;
@@ -186,7 +183,7 @@ static void updateImuAndControl() {
     float cgy = gy - gyroBiasY;
     float cgz = gz - gyroBiasZ;
     float rate = -(cgx * upX + cgy * upY + cgz * upZ);
-    if (fabsf(rate) < 0.35f) rate = 0.0f;  // deadzone to suppress idle drift
+    if (fabsf(rate) < 0.35f) rate = 0.0f;
     yawRateCW = rate;
     headingDeg = wrap360(headingDeg + yawRateCW * dt);
 
@@ -199,34 +196,46 @@ static void updateImuAndControl() {
         tiltDeg = acosf(cosT) * 57.2957795f;
     }
 
-    // Pitch & roll relative to the vertical axis (M5Unified normalizes Z as vertical when upright in RoverC)
+    // Pitch & roll relative to the vertical Z axis
     float vert = fabsf(az) > 0.15f ? fabsf(az) : 0.15f;
     pitchDeg = atan2f(ax, vert) * 57.2957795f;
     rollDeg  = atan2f(ay, vert) * 57.2957795f;
 
-    // Impact jerk magnitude (change in acceleration vector)
+    // Impact jerk magnitude
     float jerk = sqrtf((ax - prevAx) * (ax - prevAx) +
                        (ay - prevAy) * (ay - prevAy) +
                        (az - prevAz) * (az - prevAz));
     prevAx = ax; prevAy = ay; prevAz = az;
 
     // Tilt / Collision Safety Stop
+    static uint32_t tiltStartMs = 0;
     bool isMoving = (curX != 0 || curY != 0 || curZ != 0 || autoTurnActive);
     if (safetyEnabled && !safetyTripped) {
-        if (tiltDeg > TILT_LIMIT_DEG) {
-            safetyTripped = true;
-            safetyReason = "TILT";
-            emergencyStop(false);
-            Serial.printf("[SAFETY] Tilt stop triggered (%.1f deg)\n", tiltDeg);
-            return;
+        // Real tip-over has sustained tilt > TILT_LIMIT_DEG with |accel| near 1g
+        // (ignores brief centripetal acceleration spikes during fast spins)
+        bool realTilt = (tiltDeg > TILT_LIMIT_DEG) && (amag > 0.65f && amag < 1.35f);
+        if (realTilt) {
+            if (tiltStartMs == 0) tiltStartMs = nowMs;
+            if (nowMs - tiltStartMs >= 200) {
+                tiltStartMs = 0;
+                safetyTripped = true;
+                safetyReason = "TILT";
+                emergencyStop(false);
+                Serial.printf("[SAFETY] Tilt stop triggered (%.1f deg)\n", tiltDeg);
+                return;
+            }
+        } else {
+            tiltStartMs = 0;
         }
-        if (isMoving && jerk > IMPACT_JERK_G) {
+        if (isMoving && !autoTurnActive && jerk > IMPACT_JERK_G) {
             safetyTripped = true;
             safetyReason = "IMPACT";
             emergencyStop(false);
             Serial.printf("[SAFETY] Impact stop triggered (jerk=%.2fg)\n", jerk);
             return;
         }
+    } else {
+        tiltStartMs = 0;
     }
 
     if (safetyTripped) return;
@@ -247,7 +256,6 @@ static void updateImuAndControl() {
             return;
         }
 
-        // Stop as soon as we're inside the deadband
         if (fabsf(err) <= 3.5f) {
             sendMotorsRaw(0, 0, 0);
             stictionBoost = 0.0f;
@@ -264,11 +272,9 @@ static void updateImuAndControl() {
 
         autoTurnSettledMs = 0;
         float cmd = err * 0.90f - yawRateCW * 0.10f;
-        if (cmd > 42.0f) cmd = 42.0f;
-        if (cmd < -42.0f) cmd = -42.0f;
+        if (cmd > ROBOT_TURN_MAX_CMD) cmd = ROBOT_TURN_MAX_CMD;
+        if (cmd < -ROBOT_TURN_MAX_CMD) cmd = -ROBOT_TURN_MAX_CMD;
 
-        // Keep enough torque to glide through the last ~15 deg on desk,
-        // and ramp up further if stalled on high-friction surfaces like carpet
         if (fabsf(yawRateCW) < 12.0f) {
             stictionBoost += 0.45f;
             if (stictionBoost > 22.0f) stictionBoost = 22.0f;
@@ -276,8 +282,8 @@ static void updateImuAndControl() {
             stictionBoost *= 0.85f;
         }
         if (fabsf(yawRateCW) < 55.0f) {
-            float minCmd = 17.0f + stictionBoost;
-            if (minCmd > 39.0f) minCmd = 39.0f;
+            float minCmd = ROBOT_TURN_MIN_CMD + stictionBoost;
+            if (minCmd > ROBOT_TURN_MAX_CMD) minCmd = ROBOT_TURN_MAX_CMD;
             if (fabsf(cmd) < minCmd) cmd = (err > 0 ? minCmd : -minCmd);
         }
 
@@ -312,7 +318,7 @@ static const char* getChargeStateStr(m5::Power_Class::is_charging_t st, int32_t 
     if (st == m5::Power_Class::is_charging) return "CHG";
     if (vbusMv > 4200 && bat >= 95) return "FULL";
     if (st == m5::Power_Class::is_discharging) return "DIS";
-    return "UNK";
+    return "";
 }
 
 static void drawStaticScreen() {
@@ -323,16 +329,16 @@ static void drawStaticScreen() {
     disp.setTextColor(TFT_CYAN, TFT_BLACK);
     disp.setTextSize(2);
     disp.setCursor(4, 4);
-    disp.print("RoverC-Pro");
+    disp.print(ROBOT_NAME);
 
     disp.setTextSize(1);
     disp.drawFastHLine(4, 24, disp.width() - 8, TFT_DARKGREY);
 
     disp.setTextColor(TFT_WHITE, TFT_BLACK);
     disp.setCursor(4, 30);
-    disp.printf("SSID: %s", AP_SSID);
+    disp.printf("SSID: %s", ROBOT_AP_SSID);
     disp.setCursor(4, 42);
-    disp.printf("PASS: %s", AP_PASS);
+    disp.printf("PASS: %s", ROBOT_AP_PASS);
     disp.setCursor(4, 54);
     disp.printf("IP:   %s", WiFi.softAPIP().toString().c_str());
 
@@ -342,7 +348,7 @@ static void drawStaticScreen() {
     disp.setCursor(4, 206);
     disp.print("BtnA: E-STOP/Reset");
     disp.setCursor(4, 218);
-    disp.print("BtnB: Gripper");
+    disp.print(ROBOT_HAS_SERVOS ? "BtnB: Gripper" : "BtnB: LEDs");
     disp.endWrite();
 }
 
@@ -350,9 +356,10 @@ static void drawScreen(bool force = false) {
     static int lastClients = -1;
     static int32_t lastBat = -1;
     static int32_t lastCurMa = 99999;
+    static int lastBaseMv = -1;
     static int lastChgState = -1;
     static int8_t lastX = 127, lastY = 127, lastZ = 127;
-    static uint8_t lastS0 = 255, lastS1 = 255;
+    static uint8_t lastS0 = 255;
     static bool lastBase = false;
     static int lastHdg = -999;
     static int lastTilt = -999;
@@ -365,6 +372,8 @@ static void drawScreen(bool force = false) {
     int16_t vbusMv = M5.Power.getVBUSVoltage();
     int32_t curDisplayMa = (curMa / 10) * 10;
     int chgCode = (chg == m5::Power_Class::is_charging) ? 1 : ((vbusMv > 4200 && bat >= 95) ? 2 : 0);
+    float baseV = (ROBOT_HAS_BASE_BATT && baseConnected) ? robotGetBaseVoltage() : -1.0f;
+    int baseMv = (baseV > 0.0f) ? static_cast<int>(roundf(baseV * 100.0f)) : -1;  // 0.01V steps
     int hdgInt = static_cast<int>(roundf(headingDeg)) % 360;
     int tiltInt = static_cast<int>(roundf(tiltDeg));
 
@@ -372,10 +381,11 @@ static void drawScreen(bool force = false) {
         clients == lastClients &&
         bat == lastBat &&
         curDisplayMa == lastCurMa &&
+        baseMv == lastBaseMv &&
         chgCode == lastChgState &&
         curX == lastX && curY == lastY && outZ == lastZ &&
-        servoAngles[0] == lastS0 && servoAngles[1] == lastS1 &&
-        roverConnected == lastBase &&
+        servoAngles[0] == lastS0 &&
+        baseConnected == lastBase &&
         hdgInt == lastHdg &&
         tiltInt == lastTilt &&
         safetyTripped == lastTrip) {
@@ -385,10 +395,11 @@ static void drawScreen(bool force = false) {
     lastClients = clients;
     lastBat = bat;
     lastCurMa = curDisplayMa;
+    lastBaseMv = baseMv;
     lastChgState = chgCode;
     lastX = curX; lastY = curY; lastZ = outZ;
-    lastS0 = servoAngles[0]; lastS1 = servoAngles[1];
-    lastBase = roverConnected;
+    lastS0 = servoAngles[0];
+    lastBase = baseConnected;
     lastHdg = hdgInt;
     lastTilt = tiltInt;
     lastTrip = safetyTripped;
@@ -408,11 +419,15 @@ static void drawScreen(bool force = false) {
     disp.setCursor(4, 86);
     disp.printf("Bat:%3ld%% %-4s ", (long)bat, chgStr);
     disp.setCursor(4, 98);
-    disp.printf("Cur:%+4ldmA    ", (long)curDisplayMa);
+    if (ROBOT_HAS_BASE_BATT && baseV > 0.0f) {
+        disp.printf("16350: %.2fV  ", baseV);
+    } else {
+        disp.printf("Cur:%+4ldmA    ", (long)curDisplayMa);
+    }
 
-    disp.setTextColor(roverConnected ? TFT_GREEN : TFT_RED, TFT_BLACK);
+    disp.setTextColor(baseConnected ? TFT_GREEN : TFT_RED, TFT_BLACK);
     disp.setCursor(4, 112);
-    disp.printf("Base: %-10s", roverConnected ? "OK (0x38)" : "NOT FOUND");
+    disp.printf("Base: %-10s", baseConnected ? "OK (0x38)" : "NOT FOUND");
 
     disp.setTextColor(TFT_SKYBLUE, TFT_BLACK);
     disp.setCursor(4, 128);
@@ -422,7 +437,11 @@ static void drawScreen(bool force = false) {
     disp.setCursor(4, 144);
     disp.printf("X:%4d  Y:%4d", curX, curY);
     disp.setCursor(4, 156);
-    disp.printf("Z:%4d  S0:%3u", outZ, servoAngles[0]);
+    if (ROBOT_HAS_SERVOS) {
+        disp.printf("Z:%4d  S0:%3u", outZ, servoAngles[0]);
+    } else {
+        disp.printf("Z:%4d        ", outZ);
+    }
 
     if (safetyTripped) {
         disp.setTextColor(TFT_WHITE, TFT_RED);
@@ -500,6 +519,10 @@ static void handleConfig() {
 }
 
 static void handleServo() {
+    if (!ROBOT_HAS_SERVOS) {
+        server.send(400, "application/json", "{\"ok\":false}");
+        return;
+    }
     int ch = server.hasArg("ch") ? server.arg("ch").toInt() : 0;
     int angle = server.hasArg("angle") ? server.arg("angle").toInt() : 90;
     if (ch < 0) ch = 0;
@@ -508,7 +531,24 @@ static void handleServo() {
     if (angle > 180) angle = 180;
 
     servoAngles[ch] = static_cast<uint8_t>(angle);
-    roverc.setServoAngle(static_cast<uint8_t>(ch), servoAngles[ch]);
+    robotSetServo(static_cast<uint8_t>(ch), servoAngles[ch]);
+    server.send(200, "application/json", "{\"ok\":true}");
+}
+
+static uint32_t parseHexColor(const String& s) {
+    const char* p = s.c_str();
+    if (*p == '#') p++;
+    return static_cast<uint32_t>(strtoul(p, nullptr, 16)) & 0xFFFFFF;
+}
+
+static void handleLed() {
+    if (!ROBOT_HAS_LEDS) {
+        server.send(400, "application/json", "{\"ok\":false}");
+        return;
+    }
+    if (server.hasArg("l")) ledColors[0] = parseHexColor(server.arg("l"));
+    if (server.hasArg("r")) ledColors[1] = parseHexColor(server.arg("r"));
+    robotSetLeds(ledColors[0], ledColors[1]);
     server.send(200, "application/json", "{\"ok\":true}");
 }
 
@@ -518,13 +558,19 @@ static void handleStatus() {
     int32_t curMa = M5.Power.getBatteryCurrent();
     int16_t vbusMv = M5.Power.getVBUSVoltage();
     const char* chgStr = getChargeStateStr(chg, bat, vbusMv);
-    char buf[320];
+    float baseV = (ROBOT_HAS_BASE_BATT && baseConnected) ? robotGetBaseVoltage() : -1.0f;
+
+    char buf[420];
     snprintf(buf, sizeof(buf),
-             "{\"battery\":%ld,\"charge\":\"%s\",\"current_ma\":%ld,"
+             "{\"robot\":\"%s\",\"has_servos\":%s,\"has_leds\":%s,"
+             "\"battery\":%ld,\"charge\":\"%s\",\"current_ma\":%ld,\"base_v\":%.2f,"
              "\"x\":%d,\"y\":%d,\"z\":%d,\"s0\":%u,\"s1\":%u,\"clients\":%d,"
              "\"imu\":%s,\"heading\":%.1f,\"pitch\":%.1f,\"roll\":%.1f,\"tilt\":%.1f,"
              "\"hh\":%s,\"safe\":%s,\"tripped\":%s,\"reason\":\"%s\",\"turning\":%s}",
-             (long)bat, chgStr, (long)curMa,
+             ROBOT_NAME,
+             ROBOT_HAS_SERVOS ? "true" : "false",
+             ROBOT_HAS_LEDS ? "true" : "false",
+             (long)bat, chgStr, (long)curMa, baseV,
              curX, curY, outZ, servoAngles[0], servoAngles[1], WiFi.softAPgetStationNum(),
              imuReady ? "true" : "false", headingDeg, pitchDeg, rollDeg, tiltDeg,
              headingHoldEnabled ? "true" : "false",
@@ -546,25 +592,27 @@ void setup() {
     M5.Display.setRotation(0);
 
     Serial.begin(115200);
-    Serial.println("\n[RoverC-Pro] Booting...");
+    Serial.printf("\n[%s] Booting...\n", ROBOT_NAME);
 
-    // RoverC-Pro HAT communicates over I2C on GPIO 0 (SDA) and GPIO 26 (SCL) at 0x38
-    roverConnected = roverc.begin(&Wire, 0, 26, 0x38);
-    Serial.printf("[RoverC-Pro] I2C Base (0x38): %s\n", roverConnected ? "OK" : "NOT FOUND (check rear switch)");
-    if (roverConnected) {
-        roverc.setSpeed(0, 0, 0);
-        roverc.setServoAngle(0, servoAngles[0]);
-        roverc.setServoAngle(1, servoAngles[1]);
+    baseConnected = robotBegin();
+    Serial.printf("[%s] I2C Base (0x38): %s\n", ROBOT_NAME, baseConnected ? "OK" : "NOT FOUND (check rear switch)");
+    if (baseConnected) {
+        robotSetSpeed(0, 0, 0);
+        if (ROBOT_HAS_SERVOS) {
+            robotSetServo(0, servoAngles[0]);
+            robotSetServo(1, servoAngles[1]);
+        }
+        if (ROBOT_HAS_LEDS) {
+            robotSetLeds(ledColors[0], ledColors[1]);
+        }
     }
 
-    // Calibrate built-in MPU6886 IMU (keep rover still for ~0.4s at boot)
     calibrateImu();
 
-    // Start Wi-Fi Access Point
     WiFi.mode(WIFI_AP);
-    WiFi.softAP(AP_SSID, AP_PASS);
+    WiFi.softAP(ROBOT_AP_SSID, ROBOT_AP_PASS);
     IPAddress apIP = WiFi.softAPIP();
-    Serial.printf("[RoverC-Pro] AP Started: %s (%s)\n", AP_SSID, apIP.toString().c_str());
+    Serial.printf("[%s] AP Started: %s (%s)\n", ROBOT_NAME, ROBOT_AP_SSID, apIP.toString().c_str());
 
     dnsServer.start(DNS_PORT, "*", apIP);
 
@@ -575,6 +623,7 @@ void setup() {
     server.on("/api/calibrate", HTTP_POST, handleCalibrate);
     server.on("/api/config", HTTP_POST, handleConfig);
     server.on("/api/servo", HTTP_POST, handleServo);
+    server.on("/api/led", HTTP_POST, handleLed);
     server.on("/api/status", HTTP_GET, handleStatus);
     server.onNotFound(handleNotFound);
     server.begin();
@@ -588,7 +637,6 @@ void loop() {
     dnsServer.processNextRequest();
     server.handleClient();
 
-    // High-rate IMU integration, heading hold, auto-turn, and tilt/impact safety
     updateImuAndControl();
 
     // Physical button A: Emergency Stop (and clears safety trip)
@@ -597,11 +645,18 @@ void loop() {
         drawScreen(true);
     }
 
-    // Physical button B: Toggle Gripper Open/Close for quick local testing
+    // Physical button B: Toggle Gripper (RoverC-Pro) or cycle RGB LEDs (BugC2)
     if (M5.BtnB.wasPressed()) {
-        gripperClosed = !gripperClosed;
-        servoAngles[0] = gripperClosed ? 90 : 10;
-        roverc.setServoAngle(0, servoAngles[0]);
+        if (ROBOT_HAS_SERVOS) {
+            gripperClosed = !gripperClosed;
+            servoAngles[0] = gripperClosed ? 90 : 10;
+            robotSetServo(0, servoAngles[0]);
+        } else if (ROBOT_HAS_LEDS) {
+            static const uint32_t presets[] = {0x000000, 0x002840, 0x004000, 0x400000, 0x303030};
+            ledPresetIdx = (ledPresetIdx + 1) % 5;
+            ledColors[0] = ledColors[1] = presets[ledPresetIdx];
+            robotSetLeds(ledColors[0], ledColors[1]);
+        }
         drawScreen(true);
     }
 

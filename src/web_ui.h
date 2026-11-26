@@ -7,7 +7,7 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<title>RoverC-Pro Control</title>
+<title>M5 Robot Control</title>
 <style>
   :root {
     --bg: #0f172a;
@@ -50,6 +50,7 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     background: var(--card); border: 1px solid var(--border);
     border-radius: 14px; padding: 14px;
   }
+  .hidden { display: none; }
   .section-title {
     font-size: 0.8rem; text-transform: uppercase; letter-spacing: 1px;
     color: var(--muted); margin: 0 0 10px 0; display: flex; justify-content: space-between; align-items: center;
@@ -90,9 +91,7 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   button.stop { background: var(--danger); border-color: #f87171; color: #fff; }
   button.stop:active { background: #dc2626; }
 
-  .imu-grid {
-    display: grid; grid-template-columns: 104px 1fr; gap: 14px; align-items: center;
-  }
+  .imu-grid { display: grid; grid-template-columns: 104px 1fr; gap: 14px; align-items: center; }
   .compass {
     width: 100px; height: 100px; border-radius: 50%;
     border: 2px solid var(--border); background: #0f172a;
@@ -110,13 +109,23 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   .slider-row span { min-width: 42px; text-align: right; font-variant-numeric: tabular-nums; font-size: 0.85rem; }
 
   .preset-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .led-pickers { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+  .led-pickers label {
+    display: flex; align-items: center; justify-content: space-between;
+    background: #0f172a; border: 1px solid var(--border); border-radius: 10px; padding: 8px 12px;
+    font-size: 0.85rem; color: var(--muted);
+  }
+  .led-pickers input[type=color] {
+    width: 42px; height: 28px; border: none; background: transparent; cursor: pointer;
+  }
+  .led-presets { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 10px; }
   .hint { text-align: center; font-size: 0.75rem; color: var(--muted); margin-top: 6px; }
 </style>
 </head>
 <body>
 <div class="container">
   <header>
-    <h1>RoverC-Pro</h1>
+    <h1 id="robotTitle">M5 Robot</h1>
     <div class="status">
       <span id="batt">Bat: --%</span>
       <span><i id="connDot" class="dot"></i> <span id="connTxt">Ready</span></span>
@@ -189,7 +198,7 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     </div>
   </div>
 
-  <div class="card">
+  <div id="servoCard" class="card hidden">
     <div class="section-title">
       <span>Gripper &amp; Servos</span>
     </div>
@@ -208,6 +217,23 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
       <span id="servo1Val">90&deg;</span>
     </div>
   </div>
+
+  <div id="ledCard" class="card hidden">
+    <div class="section-title">
+      <span>BugC2 RGB LEDs</span>
+    </div>
+    <div class="led-pickers">
+      <label>Left LED <input id="ledL" type="color" value="#001828"></label>
+      <label>Right LED <input id="ledR" type="color" value="#001828"></label>
+    </div>
+    <div class="led-presets">
+      <button class="sm" onclick="setLeds('000000','000000')">Off</button>
+      <button class="sm" onclick="setLeds('004060','004060')">Cyan</button>
+      <button class="sm" onclick="setLeds('005000','005000')">Green</button>
+      <button class="sm" onclick="setLeds('600000','000060')">R / B</button>
+      <button class="sm" onclick="setLeds('404040','404040')">White</button>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -219,6 +245,11 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   const connDot = document.getElementById('connDot');
   const connTxt = document.getElementById('connTxt');
   const battEl = document.getElementById('batt');
+  const robotTitle = document.getElementById('robotTitle');
+  const servoCard = document.getElementById('servoCard');
+  const ledCard = document.getElementById('ledCard');
+  const ledL = document.getElementById('ledL');
+  const ledR = document.getElementById('ledR');
   const needle = document.getElementById('needle');
   const hdgVal = document.getElementById('hdgVal');
   const tiltVal = document.getElementById('tiltVal');
@@ -328,7 +359,6 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     btnSafe.classList.toggle('on', safeOn);
   }
 
-  // Keyboard support
   const keys = {};
   function recomputeKeys() {
     const s = parseInt(maxSpeedEl.value, 10);
@@ -388,6 +418,17 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     el.addEventListener('change', () => setServo(ch, el.value));
   });
 
+  function setLeds(lHex, rHex) {
+    ledL.value = '#' + lHex;
+    ledR.value = '#' + rHex;
+    fetch(`/api/led?l=${lHex}&r=${rHex}`, { method: 'POST' }).catch(() => {});
+  }
+  [ledL, ledR].forEach(el => {
+    el.addEventListener('change', () => {
+      setLeds(ledL.value.slice(1), ledR.value.slice(1));
+    });
+  });
+
   let statusBusy = false;
   async function pollStatus() {
     if (statusBusy) return;
@@ -396,8 +437,22 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
       const res = await fetch('/api/status');
       if (res.ok) {
         const d = await res.json();
-        const chgTag = d.charge === 'CHG' ? ' ⚡CHG' : (d.charge === 'FULL' ? ' FULL' : ' DIS');
-        battEl.textContent = `Bat: ${d.battery}%${chgTag} (${d.current_ma >= 0 ? '+' : ''}${d.current_ma}mA)`;
+        robotTitle.textContent = d.robot;
+        document.title = d.robot + ' Control';
+        servoCard.classList.toggle('hidden', !d.has_servos);
+        ledCard.classList.toggle('hidden', !d.has_leds);
+
+        let batTxt = `Bat: ${d.battery}%`;
+        if (d.charge) {
+          batTxt += (d.charge === 'CHG' ? ' ⚡CHG' : ` ${d.charge}`);
+        }
+        if (d.base_v > 0) {
+          batTxt += ` | Base: ${d.base_v.toFixed(2)}V`;
+        } else if (d.current_ma !== 0) {
+          batTxt += ` (${d.current_ma >= 0 ? '+' : ''}${d.current_ma}mA)`;
+        }
+        battEl.textContent = batTxt;
+
         connDot.classList.remove('err');
         connTxt.textContent = d.turning ? 'Turning...' : 'Connected';
 
