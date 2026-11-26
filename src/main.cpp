@@ -29,6 +29,7 @@ static uint32_t ledColors[2] = {0x001828, 0x001828};
 static uint8_t ledPresetIdx = 0;
 static uint32_t lastDriveMs = 0;
 static uint32_t lastScreenMs = 0;
+static uint32_t lastPowerLogMs = 0;
 static bool gripperClosed = true;
 static bool baseConnected = false;
 
@@ -321,6 +322,52 @@ static const char* getChargeStateStr(m5::Power_Class::is_charging_t st, int32_t 
     return "";
 }
 
+static void updateBaseStatus(bool force = false) {
+    if (!force && (curX != 0 || curY != 0 || curZ != 0 || autoTurnActive)) {
+        return;
+    }
+    Wire.beginTransmission(0x38);
+    bool alive = (Wire.endTransmission() == 0);
+    if (alive != baseConnected) {
+        baseConnected = alive;
+        Serial.printf("[%s] I2C Base (0x38): %s\n", ROBOT_NAME, baseConnected ? "CONNECTED" : "DISCONNECTED");
+    }
+}
+
+static void logPowerTelemetry() {
+    int32_t bat = M5.Power.getBatteryLevel();
+    int16_t batMv = M5.Power.getBatteryVoltage();
+    auto chg = M5.Power.isCharging();
+    int32_t curMa = M5.Power.getBatteryCurrent();
+    int16_t vbusMv = M5.Power.getVBUSVoltage();
+    const char* chgStr = getChargeStateStr(chg, bat, vbusMv);
+    if (!chgStr[0]) chgStr = "UNK";
+
+    if (M5.Power.getType() == m5::Power_Class::pmic_axp192) {
+        auto& axp = M5.Power.Axp192;
+        Serial.printf("[PWR] bat=%3ld%% (%.3fV) cur=%+4ldmA (chg=%.1f dis=%.1f) %s | VBUS=%.2fV %.0fmA | ACIN=%.2fV %.0fmA | APS=%.2fV EXT=%d\n",
+                      (long)bat,
+                      axp.getBatteryVoltage(),
+                      (long)curMa,
+                      axp.getBatteryChargeCurrent(),
+                      axp.getBatteryDischargeCurrent(),
+                      chgStr,
+                      axp.getVBUSVoltage(),
+                      axp.getVBUSCurrent(),
+                      axp.getACINVoltage(),
+                      axp.getACINCurrent(),
+                      axp.getAPSVoltage(),
+                      axp.getEXTEN() ? 1 : 0);
+    } else {
+        float baseV = (ROBOT_HAS_BASE_BATT && baseConnected) ? robotGetBaseVoltage() : -1.0f;
+        Serial.printf("[PWR] bat=%3ld%% (%.3fV) %s | 16350=%.2fV\n",
+                      (long)bat,
+                      batMv / 1000.0f,
+                      chgStr,
+                      baseV);
+    }
+}
+
 static void drawStaticScreen() {
     auto& disp = M5.Display;
     disp.startWrite();
@@ -586,6 +633,41 @@ static void handleNotFound() {
     server.send(302, "text/plain", "");
 }
 
+static void probeI2C() {
+    Serial.println("[I2C] Scanning HAT bus (SDA=0, SCL=26)...");
+    int found = 0;
+    for (uint8_t addr = 0x08; addr <= 0x77; addr++) {
+        Wire.beginTransmission(addr);
+        if (Wire.endTransmission() == 0) {
+            Serial.printf("[I2C] Found device at 0x%02X\n", addr);
+            found++;
+        }
+    }
+    if (found == 0) {
+        Serial.println("[I2C] No devices found (is base switch ON?)");
+        return;
+    }
+
+    Wire.beginTransmission(0x38);
+    if (Wire.endTransmission() != 0) return;
+
+    Serial.println("[I2C] Dumping 0x38 registers 0x00..0xFF:");
+    for (uint16_t row = 0; row < 256; row += 16) {
+        Serial.printf("[I2C] %02X:", (unsigned)row);
+        for (uint16_t col = 0; col < 16; col++) {
+            uint8_t reg = static_cast<uint8_t>(row + col);
+            Wire.beginTransmission(0x38);
+            Wire.write(reg);
+            if (Wire.endTransmission(false) == 0 && Wire.requestFrom((uint8_t)0x38, (uint8_t)1) == 1) {
+                Serial.printf(" %02X", Wire.read());
+            } else {
+                Serial.print(" --");
+            }
+        }
+        Serial.println();
+    }
+}
+
 void setup() {
     auto cfg = M5.config();
     M5.begin(cfg);
@@ -596,6 +678,7 @@ void setup() {
 
     baseConnected = robotBegin();
     Serial.printf("[%s] I2C Base (0x38): %s\n", ROBOT_NAME, baseConnected ? "OK" : "NOT FOUND (check rear switch)");
+    updateBaseStatus(true);
     if (baseConnected) {
         robotSetSpeed(0, 0, 0);
         if (ROBOT_HAS_SERVOS) {
@@ -630,6 +713,8 @@ void setup() {
 
     drawStaticScreen();
     drawScreen(true);
+    logPowerTelemetry();
+    lastPowerLogMs = millis();
 }
 
 void loop() {
@@ -669,5 +754,20 @@ void loop() {
     if (millis() - lastScreenMs > 250) {
         lastScreenMs = millis();
         drawScreen(false);
+    }
+
+    // Poll base presence and log power telemetry every 2 s
+    if (millis() - lastPowerLogMs >= 2000) {
+        lastPowerLogMs = millis();
+        updateBaseStatus(false);
+        logPowerTelemetry();
+    }
+
+    // Serial command 'p' re-runs I2C probe on demand
+    while (Serial.available()) {
+        int c = Serial.read();
+        if (c == 'p' || c == 'P') {
+            probeI2C();
+        }
     }
 }
