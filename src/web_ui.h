@@ -57,6 +57,11 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   }
 
   .drive-area { display: flex; flex-direction: column; align-items: center; gap: 12px; }
+  .mode-bar { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; width: 100%; margin-bottom: 10px; }
+  .mode-bar button.active-mode { background: var(--accent); color: #0f172a; border-color: var(--accent); }
+  .sticks-row { display: flex; align-items: center; justify-content: center; gap: 12px; width: 100%; }
+  .stick-col { display: flex; flex-direction: column; align-items: center; gap: 6px; }
+  .stick-label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.8px; color: var(--muted); }
   #joyWrap {
     position: relative; width: 210px; height: 210px;
     border-radius: 50%; background: radial-gradient(circle, #1e293b 0%, #0f172a 100%);
@@ -68,6 +73,14 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   }
   #joyWrap::before { width: 1px; height: 100%; }
   #joyWrap::after { height: 1px; width: 100%; }
+  .joy-lbl {
+    position: absolute; pointer-events: none;
+    font-size: 0.68rem; color: rgba(148, 163, 184, 0.65); font-weight: 600;
+  }
+  .joy-lbl.top { top: 6px; left: 50%; transform: translateX(-50%); }
+  .joy-lbl.bot { bottom: 6px; left: 50%; transform: translateX(-50%); }
+  .joy-lbl.left { left: 8px; top: 50%; transform: translateY(-50%); }
+  .joy-lbl.right { right: 8px; top: 50%; transform: translateY(-50%); }
   #joyKnob {
     width: 66px; height: 66px; border-radius: 50%;
     background: linear-gradient(145deg, #38bdf8, #0284c7);
@@ -75,8 +88,26 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     position: absolute; transform: translate(0px, 0px);
     pointer-events: none;
   }
+  .sticks-row.twin #joyWrap { width: min(156px, 42vw); height: min(156px, 42vw); }
+  .sticks-row.twin #joyKnob { width: 50px; height: 50px; }
+  #steerWrap {
+    position: relative; width: min(156px, 42vw); height: 86px; border-radius: 43px;
+    background: radial-gradient(circle, #1e293b 0%, #0f172a 100%);
+    border: 2px solid var(--border); touch-action: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #steerWrap::before {
+    content: ""; position: absolute; width: 1px; height: 100%; background: rgba(148, 163, 184, 0.15);
+  }
+  #steerKnob {
+    width: 50px; height: 50px; border-radius: 50%;
+    background: linear-gradient(145deg, #38bdf8, #0284c7);
+    box-shadow: 0 6px 18px rgba(56, 189, 248, 0.35);
+    position: absolute; transform: translateX(0px); pointer-events: none;
+  }
 
   .rot-row { width: 100%; display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; }
+  .rot-row.single-stop { grid-template-columns: 1fr; }
   .turn-row { width: 100%; display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 8px; }
   .toggle-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
 
@@ -142,12 +173,36 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
       <span>Omnidirectional Drive</span>
       <span id="vecTxt">X:0 Y:0 Z:0</span>
     </div>
+    <div class="mode-bar">
+      <button id="modeSteer" class="sm" onclick="setDriveMode('steer')">Steer</button>
+      <button id="modeStrafe" class="sm" onclick="setDriveMode('strafe')">Strafe</button>
+      <button id="modeTwin" class="sm" onclick="setDriveMode('twin')">Twin-Stick</button>
+    </div>
     <div class="drive-area">
-      <div id="joyWrap"><div id="joyKnob"></div></div>
-      <div class="rot-row">
-        <button id="btnRotL">&#8634; Spin L</button>
+      <div id="sticksRow" class="sticks-row">
+        <div class="stick-col">
+          <div id="joyWrap">
+            <span id="lblTop" class="joy-lbl top">FWD</span>
+            <span id="lblBot" class="joy-lbl bot">REV</span>
+            <span id="lblLeft" class="joy-lbl left">STEER L</span>
+            <span id="lblRight" class="joy-lbl right">STEER R</span>
+            <div id="joyKnob"></div>
+          </div>
+          <span id="leftStickLbl" class="stick-label hidden">Move / Strafe</span>
+        </div>
+        <div id="steerCol" class="stick-col hidden">
+          <div id="steerWrap">
+            <span class="joy-lbl left">&#8634; L</span>
+            <span class="joy-lbl right">R &#8635;</span>
+            <div id="steerKnob"></div>
+          </div>
+          <span class="stick-label">Steer / Rotate</span>
+        </div>
+      </div>
+      <div id="rotRow" class="rot-row">
+        <button id="btnAuxL">&#9664; Strafe L</button>
         <button id="btnStop" class="stop">STOP</button>
-        <button id="btnRotR">Spin R &#8635;</button>
+        <button id="btnAuxR">Strafe R &#9654;</button>
       </div>
     </div>
     <div class="turn-row">
@@ -162,7 +217,7 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
       <input id="maxSpeed" type="range" min="20" max="100" value="60">
       <span id="maxSpeedVal">60%</span>
     </div>
-    <div class="hint">Keyboard: W/A/S/D move &amp; strafe, Q/E rotate, Space stop</div>
+    <div id="keyHint" class="hint">Keyboard: W/S throttle, A/D steer, Q/E strafe, Space stop</div>
   </div>
 
   <div class="card">
@@ -237,8 +292,26 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
 </div>
 
 <script>
+  const sticksRow = document.getElementById('sticksRow');
   const joyWrap = document.getElementById('joyWrap');
   const joyKnob = document.getElementById('joyKnob');
+  const steerCol = document.getElementById('steerCol');
+  const steerWrap = document.getElementById('steerWrap');
+  const steerKnob = document.getElementById('steerKnob');
+  const leftStickLbl = document.getElementById('leftStickLbl');
+  const lblTop = document.getElementById('lblTop');
+  const lblBot = document.getElementById('lblBot');
+  const lblLeft = document.getElementById('lblLeft');
+  const lblRight = document.getElementById('lblRight');
+  const rotRow = document.getElementById('rotRow');
+  const btnAuxL = document.getElementById('btnAuxL');
+  const btnAuxR = document.getElementById('btnAuxR');
+  const keyHint = document.getElementById('keyHint');
+  const modeBtns = {
+    steer: document.getElementById('modeSteer'),
+    strafe: document.getElementById('modeStrafe'),
+    twin: document.getElementById('modeTwin')
+  };
   const maxSpeedEl = document.getElementById('maxSpeed');
   const maxSpeedVal = document.getElementById('maxSpeedVal');
   const vecTxt = document.getElementById('vecTxt');
@@ -263,8 +336,14 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   let state = { x: 0, y: 0, z: 0 };
   let hhOn = true;
   let safeOn = true;
-  let activePointer = null;
-  let joyRadius = 72;
+  let isBugC = false;
+  let driveMode = 'steer';
+  try {
+    const saved = localStorage.getItem('driveMode');
+    if (saved === 'steer' || saved === 'strafe' || saved === 'twin') driveMode = saved;
+  } catch {}
+  let activePointerL = null;
+  let activePointerR = null;
   let sending = false;
   let lastSent = { x: 0, y: 0, z: 0 };
 
@@ -272,42 +351,151 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     maxSpeedVal.textContent = maxSpeedEl.value + '%';
   });
 
-  function updateKnob(nx, ny) {
-    joyKnob.style.transform = `translate(${nx * joyRadius}px, ${ny * joyRadius}px)`;
+  function steerMax() {
+    return Math.round(parseInt(maxSpeedEl.value, 10) * (isBugC ? 0.6 : 0.8));
   }
 
-  function handlePointer(e) {
+  function getJoyRadius() {
+    return Math.max(24, (joyWrap.clientWidth - joyKnob.offsetWidth) / 2);
+  }
+
+  function getSteerRadius() {
+    return Math.max(24, (steerWrap.clientWidth - steerKnob.offsetWidth) / 2 - 4);
+  }
+
+  function updateKnob(nx, ny) {
+    const r = getJoyRadius();
+    joyKnob.style.transform = `translate(${nx * r}px, ${ny * r}px)`;
+  }
+
+  function updateSteerKnob(nx) {
+    const r = getSteerRadius();
+    steerKnob.style.transform = `translateX(${nx * r}px)`;
+  }
+
+  function setDriveMode(mode) {
+    if (mode !== 'steer' && mode !== 'strafe' && mode !== 'twin') mode = 'steer';
+    driveMode = mode;
+    try { localStorage.setItem('driveMode', mode); } catch {}
+
+    activePointerL = null;
+    activePointerR = null;
+    state = { x: 0, y: 0, z: 0 };
+    updateKnob(0, 0);
+    updateSteerKnob(0);
+    sendDrive(true);
+
+    Object.keys(modeBtns).forEach(k => {
+      modeBtns[k].classList.toggle('active-mode', k === mode);
+    });
+
+    const isTwin = (mode === 'twin');
+    sticksRow.classList.toggle('twin', isTwin);
+    steerCol.classList.toggle('hidden', !isTwin);
+    leftStickLbl.classList.toggle('hidden', !isTwin);
+    rotRow.classList.toggle('single-stop', isTwin);
+    btnAuxL.classList.toggle('hidden', isTwin);
+    btnAuxR.classList.toggle('hidden', isTwin);
+    btnAuxL.classList.remove('active');
+    btnAuxR.classList.remove('active');
+
+    if (mode === 'steer') {
+      lblTop.textContent = 'FWD';
+      lblBot.textContent = 'REV';
+      lblLeft.textContent = 'STEER L';
+      lblRight.textContent = 'STEER R';
+      btnAuxL.innerHTML = '&#9664; Strafe L';
+      btnAuxR.innerHTML = 'Strafe R &#9654;';
+      keyHint.textContent = 'Keyboard: W/S throttle, A/D steer, Q/E strafe, Space stop';
+    } else if (mode === 'strafe') {
+      lblTop.textContent = 'FWD';
+      lblBot.textContent = 'REV';
+      lblLeft.textContent = 'STRAFE L';
+      lblRight.textContent = 'STRAFE R';
+      btnAuxL.innerHTML = '&#8634; Spin L';
+      btnAuxR.innerHTML = 'Spin R &#8635;';
+      keyHint.textContent = 'Keyboard: W/A/S/D move & strafe, Q/E rotate, Space stop';
+    } else {
+      lblTop.textContent = 'FWD';
+      lblBot.textContent = 'REV';
+      lblLeft.textContent = 'L';
+      lblRight.textContent = 'R';
+      keyHint.textContent = 'Keyboard: W/A/S/D move & strafe, Q/E steer, Space stop';
+    }
+  }
+
+  function handleLeftPointer(e) {
     const rect = joyWrap.getBoundingClientRect();
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height / 2;
-    let dx = (e.clientX - cx) / joyRadius;
-    let dy = (e.clientY - cy) / joyRadius;
+    const r = getJoyRadius();
+    let dx = (e.clientX - cx) / r;
+    let dy = (e.clientY - cy) / r;
     const mag = Math.hypot(dx, dy);
     if (mag > 1) { dx /= mag; dy /= mag; }
     updateKnob(dx, dy);
     const scale = parseInt(maxSpeedEl.value, 10);
-    state.x = Math.round(dx * scale);
-    state.y = Math.round(-dy * scale);
+    if (driveMode === 'steer') {
+      state.y = Math.round(-dy * scale);
+      state.z = Math.round(dx * steerMax());
+    } else {
+      state.x = Math.round(dx * scale);
+      state.y = Math.round(-dy * scale);
+    }
   }
 
   joyWrap.addEventListener('pointerdown', (e) => {
-    activePointer = e.pointerId;
+    activePointerL = e.pointerId;
     joyWrap.setPointerCapture(e.pointerId);
-    handlePointer(e);
+    handleLeftPointer(e);
   });
   joyWrap.addEventListener('pointermove', (e) => {
-    if (e.pointerId !== activePointer) return;
-    handlePointer(e);
+    if (e.pointerId !== activePointerL) return;
+    handleLeftPointer(e);
   });
-  function releaseJoy(e) {
-    if (e.pointerId !== activePointer) return;
-    activePointer = null;
+  function releaseLeftJoy(e) {
+    if (e.pointerId !== activePointerL) return;
+    activePointerL = null;
     updateKnob(0, 0);
-    state.x = 0; state.y = 0;
+    if (driveMode === 'steer') {
+      state.y = 0; state.z = 0;
+    } else {
+      state.x = 0; state.y = 0;
+    }
     sendDrive(true);
   }
-  joyWrap.addEventListener('pointerup', releaseJoy);
-  joyWrap.addEventListener('pointercancel', releaseJoy);
+  joyWrap.addEventListener('pointerup', releaseLeftJoy);
+  joyWrap.addEventListener('pointercancel', releaseLeftJoy);
+
+  function handleRightPointer(e) {
+    const rect = steerWrap.getBoundingClientRect();
+    const cx = rect.left + rect.width / 2;
+    const r = getSteerRadius();
+    let dx = (e.clientX - cx) / r;
+    if (dx > 1) dx = 1;
+    if (dx < -1) dx = -1;
+    updateSteerKnob(dx);
+    state.z = Math.round(dx * steerMax());
+  }
+
+  steerWrap.addEventListener('pointerdown', (e) => {
+    activePointerR = e.pointerId;
+    steerWrap.setPointerCapture(e.pointerId);
+    handleRightPointer(e);
+  });
+  steerWrap.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== activePointerR) return;
+    handleRightPointer(e);
+  });
+  function releaseRightJoy(e) {
+    if (e.pointerId !== activePointerR) return;
+    activePointerR = null;
+    updateSteerKnob(0);
+    state.z = 0;
+    sendDrive(true);
+  }
+  steerWrap.addEventListener('pointerup', releaseRightJoy);
+  steerWrap.addEventListener('pointercancel', releaseRightJoy);
 
   function bindHoldButton(id, onDown, onUp) {
     const btn = document.getElementById(id);
@@ -317,18 +505,34 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     btn.addEventListener('pointerleave', up);
     btn.addEventListener('pointercancel', up);
   }
-  bindHoldButton('btnRotL', () => { state.z = -parseInt(maxSpeedEl.value, 10); }, () => { state.z = 0; });
-  bindHoldButton('btnRotR', () => { state.z =  parseInt(maxSpeedEl.value, 10); }, () => { state.z = 0; });
+  bindHoldButton('btnAuxL', () => {
+    const scale = parseInt(maxSpeedEl.value, 10);
+    if (driveMode === 'steer') state.x = -scale;
+    else state.z = -scale;
+  }, () => {
+    if (driveMode === 'steer') state.x = 0;
+    else state.z = 0;
+  });
+  bindHoldButton('btnAuxR', () => {
+    const scale = parseInt(maxSpeedEl.value, 10);
+    if (driveMode === 'steer') state.x = scale;
+    else state.z = scale;
+  }, () => {
+    if (driveMode === 'steer') state.x = 0;
+    else state.z = 0;
+  });
 
   document.getElementById('btnStop').addEventListener('click', () => {
     state = { x: 0, y: 0, z: 0 };
     updateKnob(0, 0);
+    updateSteerKnob(0);
     fetch('/api/stop', { method: 'POST' }).catch(() => {});
   });
 
   function turnBy(deg) {
     state = { x: 0, y: 0, z: 0 };
     updateKnob(0, 0);
+    updateSteerKnob(0);
     fetch(`/api/turn?deg=${deg}`, { method: 'POST' }).catch(() => {});
   }
 
@@ -362,18 +566,30 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   const keys = {};
   function recomputeKeys() {
     const s = parseInt(maxSpeedEl.value, 10);
-    let kx = (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0) - (keys['KeyA'] || keys['ArrowLeft'] ? 1 : 0);
-    let ky = (keys['KeyW'] || keys['ArrowUp'] ? 1 : 0) - (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0);
-    let kz = (keys['KeyE'] ? 1 : 0) - (keys['KeyQ'] ? 1 : 0);
-    if (activePointer === null) {
-      state.x = kx * s;
-      state.y = ky * s;
-      updateKnob(kx * 0.8, -ky * 0.8);
+    const ka = (keys['KeyD'] || keys['ArrowRight'] ? 1 : 0) - (keys['KeyA'] || keys['ArrowLeft'] ? 1 : 0);
+    const ky = (keys['KeyW'] || keys['ArrowUp'] ? 1 : 0) - (keys['KeyS'] || keys['ArrowDown'] ? 1 : 0);
+    const kq = (keys['KeyE'] ? 1 : 0) - (keys['KeyQ'] ? 1 : 0);
+    if (driveMode === 'steer') {
+      if (activePointerL === null) {
+        state.y = ky * s;
+        state.z = ka * steerMax();
+        updateKnob(ka * 0.8, -ky * 0.8);
+      }
+      state.x = kq * s;
+    } else {
+      if (activePointerL === null) {
+        state.x = ka * s;
+        state.y = ky * s;
+        updateKnob(ka * 0.8, -ky * 0.8);
+      }
+      if (activePointerR === null) {
+        state.z = kq * (driveMode === 'twin' ? steerMax() : s);
+        updateSteerKnob(kq * 0.8);
+      }
     }
-    state.z = kz * s;
   }
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'Space') { e.preventDefault(); state = {x:0,y:0,z:0}; updateKnob(0,0); fetch('/api/stop', {method:'POST'}).catch(()=>{}); return; }
+    if (e.code === 'Space') { e.preventDefault(); state = {x:0,y:0,z:0}; updateKnob(0,0); updateSteerKnob(0); fetch('/api/stop', {method:'POST'}).catch(()=>{}); return; }
     if (!keys[e.code]) { keys[e.code] = true; recomputeKeys(); }
   });
   window.addEventListener('keyup', (e) => {
@@ -437,6 +653,7 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
       const res = await fetch('/api/status');
       if (res.ok) {
         const d = await res.json();
+        isBugC = (d.robot === 'BugC2');
         robotTitle.textContent = d.robot;
         document.title = d.robot + ' Control';
         servoCard.classList.toggle('hidden', !d.has_servos);
@@ -480,6 +697,7 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
       statusBusy = false;
     }
   }
+  setDriveMode(driveMode);
   pollStatus();
   setInterval(pollStatus, 250);
 </script>
