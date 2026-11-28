@@ -11,6 +11,7 @@
   static constexpr bool ROBOT_HAS_SERVOS    = false;
   static constexpr bool ROBOT_HAS_LEDS      = true;
   static constexpr bool ROBOT_HAS_BASE_BATT = true;
+  static constexpr uint8_t ROBOT_STM32_BOARD_ID = 0x42; // 'B'
   static constexpr float ROBOT_TURN_MAX_CMD = 28.0f;
   static constexpr float ROBOT_TURN_MIN_CMD = 13.0f;
 
@@ -65,6 +66,7 @@
   static constexpr bool ROBOT_HAS_SERVOS    = true;
   static constexpr bool ROBOT_HAS_LEDS      = false;
   static constexpr bool ROBOT_HAS_BASE_BATT = false;
+  static constexpr uint8_t ROBOT_STM32_BOARD_ID = 0x52; // 'R'
   static constexpr float ROBOT_TURN_MAX_CMD = 42.0f;
   static constexpr float ROBOT_TURN_MIN_CMD = 17.0f;
 
@@ -100,6 +102,7 @@ static constexpr uint8_t STM32_REG_VNOM      = 0x08;
 static constexpr uint8_t STM32_REG_ADC_FILT  = 0x09;
 static constexpr uint8_t STM32_REG_FW_VER    = 0xFE;
 static constexpr uint8_t STM32_CUSTOM_FW_SIG = 0xA3;
+static constexpr uint8_t STM32_BOOT_FW_SIG   = 0xB0;
 
 static inline bool robotReadReg8(uint8_t reg, uint8_t* val) {
     Wire.beginTransmission(STM32_I2C_ADDR);
@@ -117,7 +120,11 @@ static inline bool robotWriteReg8(uint8_t reg, uint8_t val) {
     return Wire.endTransmission() == 0;
 }
 
-static inline bool robotDetectCustomFw() {
+static inline uint8_t robotReadFwSig() {
     uint8_t ver = 0;
-    return robotReadReg8(STM32_REG_FW_VER, &ver) && (ver == STM32_CUSTOM_FW_SIG);
+    return robotReadReg8(STM32_REG_FW_VER, &ver) ? ver : 0;
+}
+
+static inline bool robotDetectCustomFw() {
+    return robotReadFwSig() == STM32_CUSTOM_FW_SIG;
 }

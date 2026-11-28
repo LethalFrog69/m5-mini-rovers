@@ -6,6 +6,7 @@
 #include <math.h>
 #include "robot_hal.h"
 #include "web_ui.h"
+#include "stm32_ota.h"
 
 static const byte DNS_PORT = 53;
 
@@ -33,6 +34,8 @@ static uint32_t lastPowerLogMs = 0;
 static bool gripperClosed = true;
 static bool baseConnected = false;
 static bool customStm32 = false;
+static uint8_t stm32Sig = 0;
+static bool chargeBoostEnabled = false;
 static uint8_t tuneBrake = 0;
 static uint8_t tuneDeadband = 0;
 static uint8_t tuneSlew = 100;
@@ -85,6 +88,7 @@ static float wrap180(float deg) {
 
 static void sendMotorsRaw(int8_t x, int8_t y, int8_t z) {
     outZ = z;
+    if (stm32OtaBusy || stm32Sig == STM32_BOOT_FW_SIG) return;
     robotSetSpeed(x, y, z);
 }
 
@@ -332,11 +336,21 @@ static const char* getChargeStateStr(m5::Power_Class::is_charging_t st, int32_t 
 
 static void syncCustomStm32() {
     if (!baseConnected) {
+        stm32Sig = 0;
         customStm32 = false;
         return;
     }
-    customStm32 = robotDetectCustomFw();
-    if (customStm32) {
+    stm32Sig = robotReadFwSig();
+    customStm32 = (stm32Sig == STM32_CUSTOM_FW_SIG);
+    if (stm32Sig == STM32_BOOT_FW_SIG) {
+        uint8_t info[8] = {0};
+        if (stm32ReadBytes(0x00, info, 8)) {
+            Serial.printf("[%s] STM32 FW: Bootloader v%u (0xB0, board=%c, %uKB, page>=%u)\n",
+                          ROBOT_NAME, info[1], info[2], info[3], info[4]);
+        } else {
+            Serial.printf("[%s] STM32 FW: Bootloader (0xB0)\n", ROBOT_NAME);
+        }
+    } else if (customStm32) {
         if (!tuneInitialized) {
             robotReadReg8(STM32_REG_BRAKE, &tuneBrake);
             robotReadReg8(STM32_REG_DEADBAND, &tuneDeadband);
@@ -356,12 +370,45 @@ static void syncCustomStm32() {
         Serial.printf("[%s] STM32 FW: Custom 0xA3 (brake=%u db=%u slew=%u vcomp=%u vnom=%.2fV filt=%u)\n",
                       ROBOT_NAME, tuneBrake, tuneDeadband, tuneSlew, tuneVcomp, tuneVnom20x / 20.0f, tuneAdcFilt);
     } else {
-        Serial.printf("[%s] STM32 FW: Stock\n", ROBOT_NAME);
+        Serial.printf("[%s] STM32 FW: Stock (0x%02X)\n", ROBOT_NAME, stm32Sig);
+    }
+}
+
+static bool hasChargeBoost() {
+    return M5.Power.getType() == m5::Power_Class::pmic_axp192;
+}
+
+static void setChargeBoost(bool enable, const char* reason = nullptr) {
+    if (!hasChargeBoost()) {
+        chargeBoostEnabled = false;
+        return;
+    }
+    if (enable) {
+        if (!baseConnected || M5.Power.getVBUSVoltage() < 4200) {
+            enable = false;
+            reason = !baseConnected ? "no base" : "no USB";
+        }
+    }
+    chargeBoostEnabled = enable;
+    M5.Power.setChargeCurrent(enable ? 280 : 100);
+    if (reason) {
+        Serial.printf("[PWR] Charge current set to %umA (%s)\n", enable ? 280U : 100U, reason);
+    } else {
+        Serial.printf("[PWR] Charge current set to %umA\n", enable ? 280U : 100U);
+    }
+}
+
+static void drawScreen(bool force = false);
+
+static void enforceChargeBoostSafety() {
+    if (chargeBoostEnabled && (!baseConnected || M5.Power.getVBUSVoltage() < 4200)) {
+        setChargeBoost(false, !baseConnected ? "base disconnected" : "USB unplugged");
+        drawScreen(true);
     }
 }
 
 static void updateBaseStatus(bool force = false) {
-    if (!force && (curX != 0 || curY != 0 || curZ != 0 || autoTurnActive)) {
+    if (!force && (stm32OtaBusy || curX != 0 || curY != 0 || curZ != 0 || autoTurnActive)) {
         return;
     }
     Wire.beginTransmission(0x38);
@@ -371,7 +418,8 @@ static void updateBaseStatus(bool force = false) {
         baseConnected = alive;
         Serial.printf("[%s] I2C Base (0x38): %s\n", ROBOT_NAME, baseConnected ? "CONNECTED" : "DISCONNECTED");
     }
-    if (force || changed) {
+    enforceChargeBoostSafety();
+    if (force || changed || (alive && stm32Sig == STM32_BOOT_FW_SIG)) {
         syncCustomStm32();
     }
 }
@@ -387,13 +435,14 @@ static void logPowerTelemetry() {
 
     if (M5.Power.getType() == m5::Power_Class::pmic_axp192) {
         auto& axp = M5.Power.Axp192;
-        Serial.printf("[PWR] bat=%3ld%% (%.3fV) cur=%+4ldmA (chg=%.1f dis=%.1f) %s | VBUS=%.2fV %.0fmA | ACIN=%.2fV %.0fmA | APS=%.2fV EXT=%d\n",
+        Serial.printf("[PWR] bat=%3ld%% (%.3fV) cur=%+4ldmA (chg=%.1f dis=%.1f) %s%s | VBUS=%.2fV %.0fmA | ACIN=%.2fV %.0fmA | APS=%.2fV EXT=%d\n",
                       (long)bat,
                       axp.getBatteryVoltage(),
                       (long)curMa,
                       axp.getBatteryChargeCurrent(),
                       axp.getBatteryDischargeCurrent(),
                       chgStr,
+                      chargeBoostEnabled ? " BOOST" : "",
                       axp.getVBUSVoltage(),
                       axp.getVBUSCurrent(),
                       axp.getACINVoltage(),
@@ -441,7 +490,7 @@ static void drawStaticScreen() {
     disp.endWrite();
 }
 
-static void drawScreen(bool force = false) {
+static void drawScreen(bool force) {
     static int lastClients = -1;
     static int32_t lastBat = -1;
     static int32_t lastCurMa = 99999;
@@ -450,10 +499,11 @@ static void drawScreen(bool force = false) {
     static int8_t lastX = 127, lastY = 127, lastZ = 127;
     static uint8_t lastS0 = 255;
     static bool lastBase = false;
-    static bool lastCustomFw = false;
+    static uint8_t lastSig = 255;
     static int lastHdg = -999;
     static int lastTilt = -999;
     static bool lastTrip = false;
+    static bool lastBoost = false;
 
     int clients = WiFi.softAPgetStationNum();
     int32_t bat = M5.Power.getBatteryLevel();
@@ -476,10 +526,11 @@ static void drawScreen(bool force = false) {
         curX == lastX && curY == lastY && outZ == lastZ &&
         servoAngles[0] == lastS0 &&
         baseConnected == lastBase &&
-        customStm32 == lastCustomFw &&
+        stm32Sig == lastSig &&
         hdgInt == lastHdg &&
         tiltInt == lastTilt &&
-        safetyTripped == lastTrip) {
+        safetyTripped == lastTrip &&
+        chargeBoostEnabled == lastBoost) {
         return;
     }
 
@@ -491,12 +542,13 @@ static void drawScreen(bool force = false) {
     lastX = curX; lastY = curY; lastZ = outZ;
     lastS0 = servoAngles[0];
     lastBase = baseConnected;
-    lastCustomFw = customStm32;
+    lastSig = stm32Sig;
     lastHdg = hdgInt;
     lastTilt = tiltInt;
     lastTrip = safetyTripped;
+    lastBoost = chargeBoostEnabled;
 
-    const char* chgStr = getChargeStateStr(chg, bat, vbusMv);
+    const char* chgStr = (chgCode == 1 && chargeBoostEnabled) ? "CHG+" : getChargeStateStr(chg, bat, vbusMv);
 
     auto& disp = M5.Display;
     disp.startWrite();
@@ -517,9 +569,14 @@ static void drawScreen(bool force = false) {
         disp.printf("Cur:%+4ldmA    ", (long)curDisplayMa);
     }
 
-    disp.setTextColor(baseConnected ? TFT_GREEN : TFT_RED, TFT_BLACK);
+    uint16_t baseColor = !baseConnected ? TFT_RED
+                         : (stm32Sig == STM32_BOOT_FW_SIG ? TFT_YELLOW : TFT_GREEN);
+    const char* baseTxt = !baseConnected ? "NOT FOUND"
+                          : (stm32Sig == STM32_BOOT_FW_SIG ? "BOOT (0xB0)"
+                             : (customStm32 ? "OK (0xA3)" : "OK (0x38)"));
+    disp.setTextColor(baseColor, TFT_BLACK);
     disp.setCursor(4, 112);
-    disp.printf("Base: %-10s", baseConnected ? (customStm32 ? "OK (0xA3)" : "OK (0x38)") : "NOT FOUND");
+    disp.printf("Base: %-11s", baseTxt);
 
     disp.setTextColor(TFT_SKYBLUE, TFT_BLACK);
     disp.setCursor(4, 128);
@@ -539,6 +596,10 @@ static void drawScreen(bool force = false) {
         disp.setTextColor(TFT_WHITE, TFT_RED);
         disp.setCursor(4, 174);
         disp.printf(" STOP: %-11s", safetyReason);
+    } else if (stm32OtaBusy) {
+        disp.setTextColor(TFT_BLACK, TFT_YELLOW);
+        disp.setCursor(4, 174);
+        disp.printf(" STM32 OTA %3d%%  ", (int)stm32OtaPct);
     } else {
         disp.setTextColor(TFT_GREEN, TFT_BLACK);
         disp.setCursor(4, 174);
@@ -546,6 +607,110 @@ static void drawScreen(bool force = false) {
     }
 
     disp.endWrite();
+}
+
+static void onOtaProgress(int pct, const char* msg) {
+    (void)msg;
+    auto& disp = M5.Display;
+    disp.startWrite();
+    disp.setTextSize(1);
+    disp.setTextColor(TFT_BLACK, TFT_YELLOW);
+    disp.setCursor(4, 174);
+    disp.printf(" STM32 OTA %3d%%  ", pct);
+    disp.endWrite();
+}
+
+static void sendJsonMsg(int code, bool ok, const String& msg) {
+    String clean = msg;
+    clean.replace("\"", "'");
+    String json = String("{\"ok\":") + (ok ? "true" : "false") + ",\"msg\":\"" + clean + "\"}";
+    server.send(code, "application/json", json);
+}
+
+static bool runBundledStm32Ota(String& err) {
+    emergencyStop(true);
+    bool ok = stm32FlashImage(BUNDLED_STM32_FW, BUNDLED_STM32_FW_LEN, onOtaProgress, err);
+    updateBaseStatus(true);
+    drawScreen(true);
+    return ok;
+}
+
+static uint8_t* otaUploadBuf = nullptr;
+static size_t   otaUploadLen = 0;
+static bool     otaUploadErr = false;
+static String   otaUploadErrMsg;
+
+static void handleStm32FlashBundled() {
+    String err;
+    bool ok = runBundledStm32Ota(err);
+    sendJsonMsg(ok ? 200 : 500, ok, ok ? String(stm32OtaMsg) : err);
+}
+
+static void handleStm32FlashUpload() {
+    HTTPUpload& up = server.upload();
+    if (up.status == UPLOAD_FILE_START) {
+        if (otaUploadBuf) { free(otaUploadBuf); otaUploadBuf = nullptr; }
+        otaUploadLen = 0;
+        otaUploadErr = false;
+        otaUploadErrMsg = "";
+        if (stm32OtaBusy) {
+            otaUploadErr = true;
+            otaUploadErrMsg = "OTA already in progress";
+            return;
+        }
+        if (up.totalSize > 65536U) {
+            otaUploadErr = true;
+            otaUploadErrMsg = "File exceeds 64 KB limit";
+            return;
+        }
+        otaUploadBuf = (uint8_t*)malloc(65536U);
+        if (!otaUploadBuf) {
+            otaUploadErr = true;
+            otaUploadErrMsg = "Out of ESP32 heap memory";
+        }
+    } else if (up.status == UPLOAD_FILE_WRITE) {
+        if (!otaUploadErr && otaUploadBuf) {
+            if (otaUploadLen + up.currentSize > 65536U) {
+                otaUploadErr = true;
+                otaUploadErrMsg = "File exceeds 64 KB limit";
+            } else {
+                memcpy(otaUploadBuf + otaUploadLen, up.buf, up.currentSize);
+                otaUploadLen += up.currentSize;
+            }
+        }
+    } else if (up.status == UPLOAD_FILE_ABORTED) {
+        if (otaUploadBuf) { free(otaUploadBuf); otaUploadBuf = nullptr; }
+        otaUploadLen = 0;
+        otaUploadErr = true;
+        otaUploadErrMsg = "Upload aborted";
+    }
+}
+
+static void handleStm32FlashDone() {
+    if (otaUploadErr || !otaUploadBuf || otaUploadLen == 0) {
+        if (otaUploadBuf) { free(otaUploadBuf); otaUploadBuf = nullptr; }
+        otaUploadLen = 0;
+        sendJsonMsg(400, false, otaUploadErr ? otaUploadErrMsg : String("No firmware file uploaded"));
+        return;
+    }
+    emergencyStop(true);
+    String err;
+    bool ok = stm32FlashImage(otaUploadBuf, otaUploadLen, onOtaProgress, err);
+    free(otaUploadBuf);
+    otaUploadBuf = nullptr;
+    otaUploadLen = 0;
+    updateBaseStatus(true);
+    drawScreen(true);
+    sendJsonMsg(ok ? 200 : 400, ok, ok ? String(stm32OtaMsg) : err);
+}
+
+static void handleStm32Catch() {
+    emergencyStop(true);
+    String msg;
+    bool ok = stm32CatchBootloader(5000, msg);
+    updateBaseStatus(true);
+    drawScreen(true);
+    sendJsonMsg(ok ? 200 : 408, ok, msg);
 }
 
 static void handleRoot() {
@@ -605,6 +770,15 @@ static void handleConfig() {
     if (server.hasArg("reset_safety")) {
         safetyTripped = false;
         safetyReason = "";
+    }
+    if (server.hasArg("chg_boost")) {
+        bool want = (server.arg("chg_boost") == "1" || server.arg("chg_boost") == "true");
+        if (want && (!hasChargeBoost() || !baseConnected || M5.Power.getVBUSVoltage() < 4200)) {
+            server.send(409, "application/json",
+                        "{\"ok\":false,\"msg\":\"Requires docked RoverC base and USB power\"}");
+            return;
+        }
+        setChargeBoost(want, "web");
     }
     drawScreen(true);
     server.send(200, "application/json", "{\"ok\":true}");
@@ -700,14 +874,26 @@ static void handleStatus() {
     const char* chgStr = getChargeStateStr(chg, bat, vbusMv);
     float baseV = (ROBOT_HAS_BASE_BATT && baseConnected) ? robotGetBaseVoltage() : -1.0f;
 
-    char buf[540];
+    const char* stm32Mode = !baseConnected ? "none"
+                            : (stm32Sig == STM32_BOOT_FW_SIG ? "boot"
+                               : (customStm32 ? "app" : "stock"));
+    char cleanOtaMsg[96];
+    snprintf(cleanOtaMsg, sizeof(cleanOtaMsg), "%s", stm32OtaMsg);
+    for (char* p = cleanOtaMsg; *p; p++) {
+        if (*p == '"' || *p == '\\') *p = '\'';
+    }
+
+    char buf[780];
     snprintf(buf, sizeof(buf),
              "{\"robot\":\"%s\",\"has_servos\":%s,\"has_leds\":%s,"
              "\"battery\":%ld,\"charge\":\"%s\",\"current_ma\":%ld,\"base_v\":%.2f,"
              "\"x\":%d,\"y\":%d,\"z\":%d,\"s0\":%u,\"s1\":%u,\"clients\":%d,"
              "\"imu\":%s,\"heading\":%.1f,\"pitch\":%.1f,\"roll\":%.1f,\"tilt\":%.1f,"
              "\"hh\":%s,\"safe\":%s,\"tripped\":%s,\"reason\":\"%s\",\"turning\":%s,"
-             "\"custom_fw\":%s,\"brake\":%u,\"db\":%u,\"slew\":%u,\"vcomp\":%u,\"vnom\":%u,\"filt\":%u}",
+             "\"custom_fw\":%s,\"brake\":%u,\"db\":%u,\"slew\":%u,\"vcomp\":%u,\"vnom\":%u,\"filt\":%u,"
+             "\"stm32_mode\":\"%s\",\"stm32_sig\":%u,\"bundled_bytes\":%lu,"
+             "\"ota_busy\":%s,\"ota_pct\":%d,\"ota_msg\":\"%s\","
+             "\"has_chg_boost\":%s,\"chg_boost\":%s}",
              ROBOT_NAME,
              ROBOT_HAS_SERVOS ? "true" : "false",
              ROBOT_HAS_LEDS ? "true" : "false",
@@ -720,7 +906,11 @@ static void handleStatus() {
              safetyReason,
              autoTurnActive ? "true" : "false",
              customStm32 ? "true" : "false",
-             tuneBrake, tuneDeadband, tuneSlew, tuneVcomp, tuneVnom20x, tuneAdcFilt);
+             tuneBrake, tuneDeadband, tuneSlew, tuneVcomp, tuneVnom20x, tuneAdcFilt,
+             stm32Mode, stm32Sig, (unsigned long)BUNDLED_STM32_FW_LEN,
+             stm32OtaBusy ? "true" : "false", (int)stm32OtaPct, cleanOtaMsg,
+             hasChargeBoost() ? "true" : "false",
+             chargeBoostEnabled ? "true" : "false");
     server.send(200, "application/json", buf);
 }
 
@@ -767,6 +957,9 @@ static void probeI2C() {
 void setup() {
     auto cfg = M5.config();
     M5.begin(cfg);
+    if (hasChargeBoost()) {
+        M5.Power.setChargeCurrent(100);
+    }
     M5.Display.setRotation(0);
 
     Serial.begin(115200);
@@ -775,7 +968,7 @@ void setup() {
     baseConnected = robotBegin();
     Serial.printf("[%s] I2C Base (0x38): %s\n", ROBOT_NAME, baseConnected ? "OK" : "NOT FOUND (check rear switch)");
     updateBaseStatus(true);
-    if (baseConnected) {
+    if (baseConnected && stm32Sig != STM32_BOOT_FW_SIG) {
         robotSetSpeed(0, 0, 0);
         if (ROBOT_HAS_SERVOS) {
             robotSetServo(0, servoAngles[0]);
@@ -804,6 +997,9 @@ void setup() {
     server.on("/api/servo", HTTP_POST, handleServo);
     server.on("/api/led", HTTP_POST, handleLed);
     server.on("/api/tuning", HTTP_POST, handleTuning);
+    server.on("/api/stm32/flash_bundled", HTTP_POST, handleStm32FlashBundled);
+    server.on("/api/stm32/flash", HTTP_POST, handleStm32FlashDone, handleStm32FlashUpload);
+    server.on("/api/stm32/catch", HTTP_POST, handleStm32Catch);
     server.on("/api/status", HTTP_GET, handleStatus);
     server.onNotFound(handleNotFound);
     server.begin();
@@ -853,18 +1049,39 @@ void loop() {
         drawScreen(false);
     }
 
-    // Poll base presence and log power telemetry every 2 s
+    // Poll base presence, charge safety, and log power telemetry every 2 s
     if (millis() - lastPowerLogMs >= 2000) {
         lastPowerLogMs = millis();
         updateBaseStatus(false);
+        enforceChargeBoostSafety();
         logPowerTelemetry();
     }
 
-    // Serial command 'p' re-runs I2C probe on demand
+    // Serial commands: 'p'=I2C probe, 'f'=flash bundled STM32 FW over I2C, 'b'=enter bootloader, 'c'=toggle charge boost
     while (Serial.available()) {
         int c = Serial.read();
         if (c == 'p' || c == 'P') {
             probeI2C();
+        } else if (c == 'c' || c == 'C') {
+            setChargeBoost(!chargeBoostEnabled, "serial");
+            drawScreen(true);
+        } else if (c == 'f' || c == 'F') {
+            String err;
+            Serial.printf("[STM32-OTA] Starting bundled I2C flash (%lu B)...\n",
+                          (unsigned long)BUNDLED_STM32_FW_LEN);
+            if (runBundledStm32Ota(err)) {
+                Serial.printf("[STM32-OTA] SUCCESS: %s\n", stm32OtaMsg);
+            } else {
+                Serial.printf("[STM32-OTA] FAILED: %s\n", err.c_str());
+            }
+        } else if (c == 'b' || c == 'B') {
+            String err;
+            if (stm32EnterBootloader(err)) {
+                updateBaseStatus(true);
+                drawScreen(true);
+            } else {
+                Serial.printf("[STM32-OTA] Bootloader enter failed: %s\n", err.c_str());
+            }
         }
     }
 }

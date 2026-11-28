@@ -151,6 +151,14 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     width: 42px; height: 28px; border: none; background: transparent; cursor: pointer;
   }
   .led-presets { display: grid; grid-template-columns: repeat(5, 1fr); gap: 6px; margin-top: 10px; }
+  .badge { font-size: 0.72rem; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: #0f172a; color: var(--muted); font-weight: 600; }
+  .badge.app { border-color: var(--ok); color: #bbf7d0; }
+  .badge.boot { border-color: var(--warn); color: #fde68a; }
+  .badge.stock { border-color: var(--accent); color: #bae6fd; }
+  .ota-bar { width: 100%; height: 8px; border-radius: 4px; background: #0f172a; border: 1px solid var(--border); overflow: hidden; margin: 10px 0 6px; }
+  .ota-fill { height: 100%; width: 0%; background: var(--accent); transition: width 0.2s; }
+  .file-row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .file-row input[type=file] { flex: 1; min-width: 0; font-size: 0.78rem; color: var(--muted); background: #0f172a; border: 1px solid var(--border); border-radius: 8px; padding: 6px; }
   .hint { text-align: center; font-size: 0.75rem; color: var(--muted); margin-top: 6px; }
 </style>
 </head>
@@ -320,6 +328,34 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
       <button class="sm" onclick="applyTunePreset(1,8,12,1,4)">Smooth</button>
       <button class="sm" onclick="applyTunePreset(1,12,45,1,4)">Snappy</button>
     </div>
+  </div>
+
+  <div id="chgBoostCard" class="card hidden">
+    <div class="section-title">
+      <span>RoverC Battery Charging</span>
+      <span id="chgBoostBadge" class="badge">100 mA Safe</span>
+    </div>
+    <button id="btnChgBoost" style="width:100%;" onclick="toggleChargeBoost()">Charge Boost (280mA): OFF</button>
+    <div id="chgBoostHint" class="hint" style="text-align:left; margin-top:6px;">
+      Enable only while docked with rear switch ON. Auto-resets to 100 mA on boot or unplug.
+    </div>
+  </div>
+
+  <div id="otaCard" class="card">
+    <div class="section-title">
+      <span>STM32 I2C Bootloader</span>
+      <span id="stm32Badge" class="badge">--</span>
+    </div>
+    <div class="preset-row">
+      <button id="btnFlashBundled" class="sm" onclick="flashBundledStm32()">Flash Bundled FW</button>
+      <button id="btnCatchBoot" class="sm" onclick="catchStm32Boot()">Recovery Catch (5s)</button>
+    </div>
+    <div class="file-row">
+      <input id="stm32File" type="file" accept=".bin">
+      <button id="btnFlashFile" class="sm" onclick="flashUploadedStm32()">Upload .bin</button>
+    </div>
+    <div class="ota-bar"><div id="otaFill" class="ota-fill"></div></div>
+    <div id="otaMsg" class="hint" style="text-align:left; margin-top:2px;">Idle</div>
   </div>
 </div>
 
@@ -686,6 +722,19 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   const tuneSlewVal = document.getElementById('tuneSlewVal');
   const tuneFilt = document.getElementById('tuneFilt');
   const tuneFiltVal = document.getElementById('tuneFiltVal');
+  const chgBoostCard = document.getElementById('chgBoostCard');
+  const chgBoostBadge = document.getElementById('chgBoostBadge');
+  const btnChgBoost = document.getElementById('btnChgBoost');
+  const chgBoostHint = document.getElementById('chgBoostHint');
+  let chgBoostOn = false;
+  const stm32Badge = document.getElementById('stm32Badge');
+  const btnFlashBundled = document.getElementById('btnFlashBundled');
+  const btnCatchBoot = document.getElementById('btnCatchBoot');
+  const btnFlashFile = document.getElementById('btnFlashFile');
+  const stm32File = document.getElementById('stm32File');
+  const otaFill = document.getElementById('otaFill');
+  const otaMsg = document.getElementById('otaMsg');
+  let localOtaLock = false;
 
   let tuneState = { brake: 0, db: 0, slew: 100, vcomp: 0, filt: 4 };
   let tuneBusy = false;
@@ -787,6 +836,36 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
         } else {
           safetyAlert.classList.remove('show');
         }
+
+        const modeMap = {
+          app: ['App (0xA3)', 'app'],
+          boot: ['Bootloader (0xB0)', 'boot'],
+          stock: [`Stock (0x${(d.stm32_sig || 0).toString(16).toUpperCase()})`, 'stock'],
+          none: ['Not Found', '']
+        };
+        const bm = modeMap[d.stm32_mode] || ['Unknown', ''];
+        stm32Badge.textContent = bm[0];
+        stm32Badge.className = 'badge ' + bm[1];
+        if (d.bundled_bytes) {
+          btnFlashBundled.textContent = `Flash Bundled (${(d.bundled_bytes / 1024).toFixed(1)}KB)`;
+        }
+        if (d.ota_busy || !localOtaLock) {
+          if (typeof d.ota_pct === 'number') otaFill.style.width = d.ota_pct + '%';
+          if (d.ota_msg) otaMsg.textContent = d.ota_msg;
+        }
+        const lock = !!(d.ota_busy || localOtaLock);
+        btnFlashBundled.disabled = lock;
+        btnCatchBoot.disabled = lock;
+        btnFlashFile.disabled = lock;
+
+        chgBoostCard.classList.toggle('hidden', !d.has_chg_boost);
+        if (d.has_chg_boost) {
+          chgBoostOn = !!d.chg_boost;
+          btnChgBoost.textContent = `Charge Boost (280mA): ${chgBoostOn ? 'ON' : 'OFF'}`;
+          btnChgBoost.classList.toggle('on', chgBoostOn);
+          chgBoostBadge.textContent = chgBoostOn ? '280 mA Boost' : '100 mA Safe';
+          chgBoostBadge.className = 'badge ' + (chgBoostOn ? 'boot' : 'app');
+        }
       }
     } catch {
       connDot.classList.add('err');
@@ -794,6 +873,74 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     } finally {
       statusBusy = false;
     }
+  }
+
+  async function flashBundledStm32() {
+    localOtaLock = true;
+    otaFill.style.width = '5%';
+    otaMsg.textContent = 'Flashing bundled STM32 firmware over I2C...';
+    try {
+      const res = await fetch('/api/stm32/flash_bundled', { method: 'POST' });
+      const j = await res.json();
+      otaFill.style.width = j.ok ? '100%' : '0%';
+      otaMsg.textContent = (j.ok ? 'OK: ' : 'Error: ') + j.msg;
+    } catch {
+      otaMsg.textContent = 'Request error while flashing STM32';
+    } finally {
+      localOtaLock = false;
+      pollStatus();
+    }
+  }
+
+  async function flashUploadedStm32() {
+    const f = stm32File.files && stm32File.files[0];
+    if (!f) { otaMsg.textContent = 'Select a stamped STM32 OTA .bin file first'; return; }
+    localOtaLock = true;
+    otaFill.style.width = '5%';
+    otaMsg.textContent = `Uploading ${f.name} (${f.size} B) & flashing...`;
+    try {
+      const fd = new FormData();
+      fd.append('firmware', f, f.name);
+      const res = await fetch('/api/stm32/flash', { method: 'POST', body: fd });
+      const j = await res.json();
+      otaFill.style.width = j.ok ? '100%' : '0%';
+      otaMsg.textContent = (j.ok ? 'OK: ' : 'Error: ') + j.msg;
+    } catch {
+      otaMsg.textContent = 'Upload/flash request failed';
+    } finally {
+      localOtaLock = false;
+      pollStatus();
+    }
+  }
+
+  async function catchStm32Boot() {
+    localOtaLock = true;
+    otaFill.style.width = '10%';
+    otaMsg.textContent = 'Polling 0x38 for 5s (power-cycle robot base now)...';
+    try {
+      const res = await fetch('/api/stm32/catch', { method: 'POST' });
+      const j = await res.json();
+      otaFill.style.width = j.ok ? '100%' : '0%';
+      otaMsg.textContent = j.msg;
+    } catch {
+      otaMsg.textContent = 'Recovery catch request failed';
+    } finally {
+      localOtaLock = false;
+      pollStatus();
+    }
+  }
+
+  async function toggleChargeBoost() {
+    const next = !chgBoostOn;
+    try {
+      const res = await fetch(`/api/config?chg_boost=${next ? 1 : 0}`, { method: 'POST' });
+      const j = await res.json();
+      if (!j.ok && j.msg) chgBoostHint.textContent = j.msg;
+      else chgBoostHint.textContent = 'Enable only while docked with rear switch ON. Auto-resets to 100 mA on boot or unplug.';
+    } catch {
+      chgBoostHint.textContent = 'Request failed';
+    }
+    pollStatus();
   }
   setDriveMode(driveMode);
   pollStatus();
