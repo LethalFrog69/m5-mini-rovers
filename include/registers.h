@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "bootloader_proto.h"
 
 // Writable command & tuning registers
 #define REG_MOTOR_0         0x00
@@ -56,6 +57,8 @@ typedef struct {
 #endif
     volatile uint16_t battery_adc;
     volatile uint32_t last_i2c_ms;
+    volatile uint8_t  bl_unlock_stage;
+    volatile bool     enter_bootloader;
 } DeviceState_t;
 
 extern DeviceState_t g_state;

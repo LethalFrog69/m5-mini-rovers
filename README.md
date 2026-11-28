@@ -56,15 +56,24 @@ Download the schematic PDFs from the **Schematic** section on each official M5St
 | `0x20`–`0x23` | R | `0` | **BugC2 (`0x20`):** Smoothed battery 8-bit ADC (`adc12 >> 4`)<br>**RoverC-Pro (`0x20`–`0x23`):** Servo 0–1 pulse width (`uint16_t` big-endian µs) |
 | `0x30`–`0x31` | R | `0` | **BugC2:** Smoothed battery 12-bit ADC (`LSB`, `MSB`) |
 | `0x40`–`0x43` | R | `0` | Applied post-curve motor 0–3 speed (`int8_t`, `-100` to `+100`) |
-| `0xFE` | R | `0xA3` | Custom firmware signature |
+| `0xFD` | W | — | Two-byte unlock (`0xB0`, `0x07`) to enter 2 KB I2C IAP bootloader |
+| `0xFE` | R | `0xA3` | Firmware mode signature (`0xA3` = App, `0xB0` = Bootloader) |
 
 ## Build & Flash Profiles (`platformio.ini`)
 
-1. **`bugc2_jlink` (Default):** Flashes BugC2 (`STM32F030F4P6`, 16 KB @ `0x08000000`) via **SEGGER J-Link EDU Mini**.
-2. **`bugc2_jeff_probe`:** Flashes BugC2 (`STM32F030F4P6`, 16 KB @ `0x08000000`) via **FLIRC Jeff Probe** (Black Magic Probe).
-3. **`bugc2_app_offset`:** Links BugC2 at `0x08001000` and copies the Cortex-M0 vector table into SRAM (`0x20000000`) on startup so the app can run behind a 4 KB I2C IAP bootloader.
-4. **`roverc_pro_jlink`:** Flashes RoverC-Pro (`STM32F030C8T6`, 64 KB @ `0x08000000`) via **SEGGER J-Link EDU Mini**.
-5. **`roverc_pro_jeff_probe`:** Flashes RoverC-Pro (`STM32F030C8T6`, 64 KB @ `0x08000000`) via **FLIRC Jeff Probe** (Black Magic Probe).
+1. **`bugc2_jlink` / `bugc2_jeff_probe`:** Standalone BugC2 full 16 KB @ `0x08000000`.
+2. **`roverc_pro_jlink` / `roverc_pro_jeff_probe`:** Standalone RoverC-Pro full 64 KB @ `0x08000000`.
+3. **`bugc2_bl` / `roverc_pro_bl`:** Bare-metal 2 KB I2C IAP bootloaders (`0x08000000–0x080007FF`).
+4. **`bugc2_app` / `roverc_pro_app`:** OTA-ready apps @ `0x08000800` with SRAM vector remap and `AppMeta_t` + CRC-32 stamping (`scripts/stamp_app.py`), outputting `dist/*_app_ota.bin`, merged `dist/*_combined.hex`/`.bin`, and `Rover/src/bundled_stm32_*.h`.
+
+## One-Time Bootloader Install & M5Stick I2C OTA
+
+1. Build bootloaders before OTA apps:
+   ```powershell
+   & "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe" run -e bugc2_bl -e roverc_pro_bl -e bugc2_app -e roverc_pro_app
+   ```
+2. Flash `dist/bugc2_combined.hex` or `dist/roverc_pro_combined.hex` once via SWD (J-Link `loadbin` `.bin 0x08000000` or Jeff Probe GDB `load` `.hex`).
+3. Thereafter, update the STM32 over I2C (`0x38`) directly from the M5Stick Web UI (**STM32 I2C Bootloader** card -> **Flash Bundled FW**, **Upload .bin**, or **Recovery Catch (5s)**) or via `'f'` over `115200`-baud serial.
 
 ---
 

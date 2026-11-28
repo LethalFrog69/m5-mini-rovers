@@ -1,4 +1,5 @@
 #include "registers.h"
+#include "bootloader_proto.h"
 #include "stm32f0xx_hal.h"
 
 DeviceState_t g_state;
@@ -35,10 +36,16 @@ void Registers_Init(void) {
     g_state.adc_filter_shift = 4;   // ~160 ms EMA time constant @ 100 Hz
     g_state.battery_adc      = 0;
     g_state.last_i2c_ms      = HAL_GetTick();
+    g_state.bl_unlock_stage  = 0;
+    g_state.enter_bootloader = false;
 }
 
 void Registers_WriteByte(uint8_t reg, uint8_t val) {
     g_state.last_i2c_ms = HAL_GetTick();
+
+    if (reg != REG_BOOTLOADER) {
+        g_state.bl_unlock_stage = 0;
+    }
 
     if (reg <= REG_MOTOR_3) {
         int8_t spd = (int8_t)val;
@@ -110,6 +117,15 @@ void Registers_WriteByte(uint8_t reg, uint8_t val) {
             g_state.led_dirty = true;
         }
 #endif
+    } else if (reg == REG_BOOTLOADER) {
+        if (val == BL_UNLOCK_1) {
+            g_state.bl_unlock_stage = 1U;
+        } else if (val == BL_UNLOCK_2 && g_state.bl_unlock_stage == 1U) {
+            g_state.enter_bootloader = true;
+            g_state.bl_unlock_stage  = 0U;
+        } else {
+            g_state.bl_unlock_stage = 0U;
+        }
     }
 }
 

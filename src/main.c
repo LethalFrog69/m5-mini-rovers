@@ -1,5 +1,6 @@
 #include "stm32f0xx_hal.h"
 #include "board_pins.h"
+#include "bootloader_proto.h"
 #include "registers.h"
 #include "i2c_slave.h"
 #include "motor_pwm.h"
@@ -13,6 +14,23 @@
 #define FAILSAFE_TIMEOUT_MS 700U
 
 #ifdef APP_FLASH_OFFSET
+#ifdef ROBOT_ROVERC_PRO
+  #define APP_BOARD_ID BOARD_ID_ROVERC_PRO
+#else
+  #define APP_BOARD_ID BOARD_ID_BUGC2
+#endif
+
+// Placed immediately after .isr_vector at 0x080008C0; patched post-build by stamp_app.py
+__attribute__((section(".app_meta"), used))
+const AppMeta_t g_app_meta = {
+    APP_META_MAGIC,
+    APP_BOARD_ID,
+    APP_FW_SIG,
+    0U,
+    0U,
+    0U
+};
+
 static void Remap_VectorTable_To_SRAM(void) {
     volatile uint32_t *ram_vt   = (volatile uint32_t *)0x20000000U;
     const uint32_t    *flash_vt = (const uint32_t *)APP_FLASH_OFFSET;
@@ -21,6 +39,7 @@ static void Remap_VectorTable_To_SRAM(void) {
     }
     __HAL_RCC_SYSCFG_CLK_ENABLE();
     __HAL_SYSCFG_REMAPMEMORY_SRAM();
+    __enable_irq();
 }
 #endif
 
@@ -87,6 +106,19 @@ int main(void) {
             Battery_ADC_Update();
         }
 #endif
+
+        if (g_state.enter_bootloader) {
+            Motor_EmergencyStop();
+#ifdef ROBOT_ROVERC_PRO
+            HAL_TIM_Base_Stop_IT(&htim6);
+            SERVO0_PORT->BRR = SERVO0_PIN;
+            SERVO1_PORT->BRR = SERVO1_PIN;
+#endif
+            HAL_Delay(20);
+            __disable_irq();
+            *(volatile uint32_t *)BL_MAGIC_ADDR = BL_ENTER_MAGIC;
+            NVIC_SystemReset();
+        }
 
         // Hardware failsafe: stop motors if ESP32 host stops communicating
         if ((HAL_GetTick() - g_state.last_i2c_ms) > FAILSAFE_TIMEOUT_MS) {
