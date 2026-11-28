@@ -1,0 +1,82 @@
+#include "registers.h"
+#include "stm32f0xx_hal.h"
+
+DeviceState_t g_state;
+
+void Registers_Init(void) {
+    for (uint8_t i = 0; i < 4; i++) {
+        g_state.target_speed[i]  = 0;
+        g_state.applied_speed[i] = 0;
+        g_state.led_buf[i]       = 0;
+    }
+    g_state.led_grb[0]       = 0;
+    g_state.led_grb[1]       = 0;
+    g_state.brake_mode       = 0;
+    g_state.deadband         = 0;
+    g_state.slew_step        = 100; // Instant by default
+    g_state.vcomp_en         = 0;
+    g_state.vnom_20x         = 74;  // 3.70 V nominal
+    g_state.adc_filter_shift = 4;   // ~160 ms EMA time constant @ 100 Hz
+    g_state.led_dirty        = false;
+    g_state.battery_adc      = 0;
+    g_state.last_i2c_ms      = HAL_GetTick();
+}
+
+void Registers_WriteByte(uint8_t reg, uint8_t val) {
+    g_state.last_i2c_ms = HAL_GetTick();
+
+    if (reg <= REG_MOTOR_3) {
+        int8_t spd = (int8_t)val;
+        if (spd > 100)  spd = 100;
+        if (spd < -100) spd = -100;
+        g_state.target_speed[reg] = spd;
+    } else if (reg == REG_BRAKE_MODE) {
+        g_state.brake_mode = (val != 0) ? 1 : 0;
+    } else if (reg == REG_DEADBAND) {
+        g_state.deadband = (val > 60) ? 60 : val;
+    } else if (reg == REG_SLEW_STEP) {
+        g_state.slew_step = (val == 0) ? 1 : ((val > 100) ? 100 : val);
+    } else if (reg == REG_VCOMP_EN) {
+        g_state.vcomp_en = (val != 0) ? 1 : 0;
+    } else if (reg == REG_VNOM_20X) {
+        g_state.vnom_20x = val;
+    } else if (reg == REG_ADC_FILTER) {
+        g_state.adc_filter_shift = (val < 1) ? 1 : ((val > 7) ? 7 : val);
+    } else if (reg >= REG_LED_CTRL && reg < (REG_LED_CTRL + 4)) {
+        uint8_t offset = reg - REG_LED_CTRL;
+        g_state.led_buf[offset] = val;
+        if (offset == 3) {
+            uint32_t grb = ((uint32_t)g_state.led_buf[2] << 16) |
+                           ((uint32_t)g_state.led_buf[1] << 8) |
+                           (uint32_t)g_state.led_buf[3];
+            uint8_t idx = g_state.led_buf[0];
+            if (idx == 0) {
+                g_state.led_grb[0] = grb;
+            } else if (idx == 1) {
+                g_state.led_grb[1] = grb;
+            } else {
+                g_state.led_grb[0] = grb;
+                g_state.led_grb[1] = grb;
+            }
+            g_state.led_dirty = true;
+        }
+    }
+}
+
+uint8_t Registers_ReadByte(uint8_t reg) {
+    if (reg <= REG_MOTOR_3)        return (uint8_t)g_state.target_speed[reg];
+    if (reg == REG_BRAKE_MODE)     return g_state.brake_mode;
+    if (reg == REG_DEADBAND)       return g_state.deadband;
+    if (reg == REG_SLEW_STEP)      return g_state.slew_step;
+    if (reg == REG_VCOMP_EN)       return g_state.vcomp_en;
+    if (reg == REG_VNOM_20X)       return g_state.vnom_20x;
+    if (reg == REG_ADC_FILTER)     return g_state.adc_filter_shift;
+    if (reg == REG_ADC_8BIT)       return (uint8_t)((g_state.battery_adc >> 4) & 0xFF);
+    if (reg == REG_ADC_12BIT_LOW)  return (uint8_t)(g_state.battery_adc & 0xFF);
+    if (reg == REG_ADC_12BIT_HIGH) return (uint8_t)((g_state.battery_adc >> 8) & 0xFF);
+    if (reg >= REG_APPLIED_0 && reg <= REG_APPLIED_3) {
+        return (uint8_t)g_state.applied_speed[reg - REG_APPLIED_0];
+    }
+    if (reg == REG_FW_VERSION)     return 0xA3;
+    return 0x00;
+}
