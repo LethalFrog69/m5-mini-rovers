@@ -1,12 +1,21 @@
 #include <Arduino.h>
 #include <M5Unified.h>
 #include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <math.h>
 #include "robot_hal.h"
 #include "web_ui.h"
 #include "stm32_ota.h"
+#include "rc_protocol.h"
+
+#if defined(ROBOT_BUGC2)
+  static constexpr uint8_t MY_RC_TARGET_ID = RC_TARGET_BUGC2;
+#else
+  static constexpr uint8_t MY_RC_TARGET_ID = RC_TARGET_ROVERC;
+#endif
 
 static const byte DNS_PORT = 53;
 
@@ -43,6 +52,28 @@ static uint8_t tuneVcomp = 0;
 static uint8_t tuneVnom20x = 74;
 static uint8_t tuneAdcFilt = 4;
 static bool tuneInitialized = false;
+
+// ESP-NOW remote controller (Atom JoyStick) state
+static portMUX_TYPE rcMux = portMUX_INITIALIZER_UNLOCKED;
+static RcCmdPacket rcRxCmd = {};
+static volatile bool rcRxPending = false;
+static uint32_t rcLastRxMs = 0;
+static uint32_t rcLastTelemMs = 0;
+static uint8_t rcLastActionId = 0;
+static bool rcActionInit = false;
+static bool rcConnected = false;
+static bool rcDriving = false;
+static uint8_t rcCtrlMac[6] = {};
+static bool rcCtrlMacPending = false;
+static bool rcCtrlPeerAdded = false;
+static uint16_t rcLastSeq = 0;
+static bool rcSeqInit = false;
+static uint16_t rcRxCount = 0;
+static uint16_t rcDropCount = 0;
+static uint32_t rcMaxGapMs = 0;
+static uint32_t rcLastLogMs = 0;
+static uint32_t rcLastBcastMs = 0;
+static uint32_t rcMaxLoopUs = 0;
 
 // IMU state & calibration
 static bool imuReady = false;
@@ -954,6 +985,219 @@ static void probeI2C() {
     }
 }
 
+static void toggleAuxFeature() {
+    if (stm32OtaBusy || stm32Sig == STM32_BOOT_FW_SIG) return;
+    if (ROBOT_HAS_SERVOS) {
+        gripperClosed = !gripperClosed;
+        servoAngles[0] = gripperClosed ? 90 : 10;
+        robotSetServo(0, servoAngles[0]);
+    } else if (ROBOT_HAS_LEDS) {
+        static const uint32_t presets[] = {0x000000, 0x002840, 0x004000, 0x400000, 0x303030};
+        ledPresetIdx = (ledPresetIdx + 1) % 5;
+        ledColors[0] = ledColors[1] = presets[ledPresetIdx];
+        robotSetLeds(ledColors[0], ledColors[1]);
+    }
+}
+
+static void onEspNowRecv(const esp_now_recv_info_t* info, const uint8_t* data, int len) {
+    if (len != sizeof(RcCmdPacket)) return;
+    RcCmdPacket pkt;
+    memcpy(&pkt, data, sizeof(pkt));
+    if (pkt.magic != RC_MAGIC || pkt.type != RC_PKT_CMD || pkt.target_id != MY_RC_TARGET_ID) return;
+    if (pkt.crc16 != rcCrc16((const uint8_t*)&pkt, sizeof(pkt) - sizeof(pkt.crc16))) return;
+
+    portENTER_CRITICAL(&rcMux);
+    memcpy(&rcRxCmd, &pkt, sizeof(pkt));
+    if (info && info->src_addr) {
+        if (memcmp(rcCtrlMac, info->src_addr, 6) != 0) {
+            memcpy(rcCtrlMac, info->src_addr, 6);
+            rcCtrlMacPending = true;
+        }
+    }
+    rcRxPending = true;
+    portEXIT_CRITICAL(&rcMux);
+}
+
+static void registerUnicastPeer(const uint8_t* mac) {
+    if (esp_now_is_peer_exist(mac)) {
+        rcCtrlPeerAdded = true;
+        return;
+    }
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, mac, 6);
+    peer.channel = 0;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
+    if (esp_now_add_peer(&peer) != ESP_OK) {
+        peer.ifidx = WIFI_IF_AP;
+        esp_now_add_peer(&peer);
+    }
+    rcCtrlPeerAdded = esp_now_is_peer_exist(mac);
+    Serial.printf("[RC] Unicast peer %02X:%02X:%02X:%02X:%02X:%02X (%s)\n",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+                  rcCtrlPeerAdded ? "OK" : "FAIL");
+}
+
+static void initEspNow() {
+    esp_wifi_set_channel(RC_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    if (esp_now_init() != ESP_OK) {
+        Serial.println("[RC] esp_now_init failed");
+        return;
+    }
+    esp_now_register_recv_cb(onEspNowRecv);
+
+    esp_now_peer_info_t peer = {};
+    memcpy(peer.peer_addr, RC_BROADCAST_MAC, 6);
+    peer.channel = 0;
+    peer.ifidx = WIFI_IF_STA;
+    peer.encrypt = false;
+    if (esp_now_add_peer(&peer) != ESP_OK) {
+        peer.ifidx = WIFI_IF_AP;
+        esp_now_add_peer(&peer);
+    }
+    Serial.printf("[RC] ESP-NOW ready (target=%u, ch=%u, PS=NONE)\n", MY_RC_TARGET_ID, RC_WIFI_CHANNEL);
+}
+
+static void processEspNow() {
+    bool hasPkt = false;
+    bool newPeer = false;
+    uint8_t peerMac[6] = {};
+    RcCmdPacket cmd = {};
+    portENTER_CRITICAL(&rcMux);
+    if (rcRxPending) {
+        memcpy(&cmd, &rcRxCmd, sizeof(cmd));
+        rcRxPending = false;
+        hasPkt = true;
+    }
+    if (rcCtrlMacPending) {
+        memcpy(peerMac, rcCtrlMac, 6);
+        rcCtrlMacPending = false;
+        newPeer = true;
+    }
+    portEXIT_CRITICAL(&rcMux);
+
+    if (newPeer) {
+        rcCtrlPeerAdded = false;
+        registerUnicastPeer(peerMac);
+    }
+
+    uint32_t nowMs = millis();
+    if (hasPkt) {
+        if (!rcConnected) {
+            rcConnected = true;
+            rcSeqInit = false;
+            rcRxCount = 0;
+            rcDropCount = 0;
+            rcMaxGapMs = 0;
+            rcLastLogMs = nowMs;
+            Serial.println("[RC] Controller connected");
+        } else {
+            uint32_t gap = nowMs - rcLastRxMs;
+            if (gap > rcMaxGapMs) rcMaxGapMs = gap;
+        }
+        rcLastRxMs = nowMs;
+        rcRxCount++;
+        if (rcSeqInit) {
+            uint16_t delta = (uint16_t)(cmd.seq - rcLastSeq);
+            if (delta > 1 && delta < 100) {
+                rcDropCount += (uint16_t)(delta - 1);
+            }
+        }
+        rcLastSeq = cmd.seq;
+        rcSeqInit = true;
+
+        if (!rcActionInit || cmd.action_id != rcLastActionId) {
+            rcLastActionId = cmd.action_id;
+            rcActionInit = true;
+            if (cmd.action_flags != 0) {
+                Serial.printf("[RC] t=%lu ACT id=%u flags=0x%02X seq=%u\n",
+                              (unsigned long)nowMs, cmd.action_id, cmd.action_flags, cmd.seq);
+            }
+            if (cmd.action_flags & RC_FLAG_ESTOP) {
+                rcDriving = false;
+                emergencyStop(true);
+                drawScreen(true);
+            }
+            if (cmd.action_flags & RC_FLAG_AUX_TOGGLE) {
+                toggleAuxFeature();
+                drawScreen(true);
+            }
+            if (cmd.action_flags & RC_FLAG_HH_TOGGLE) {
+                headingHoldEnabled = !headingHoldEnabled;
+                targetHeadingDeg = headingDeg;
+                drawScreen(true);
+            }
+            if (cmd.action_flags & RC_FLAG_CAL_IMU) {
+                calibrateImu();
+                drawScreen(true);
+            }
+        }
+
+        if (cmd.x != 0 || cmd.y != 0 || cmd.z != 0) {
+            if (!rcDriving) {
+                Serial.printf("[RC] t=%lu DRV START xyz=(%d,%d,%d)\n",
+                              (unsigned long)nowMs, cmd.x, cmd.y, cmd.z);
+            }
+            rcDriving = true;
+            applyUserDrive(clampSpeed(cmd.x), clampSpeed(cmd.y), clampSpeed(cmd.z));
+        } else if (rcDriving) {
+            rcDriving = false;
+            Serial.printf("[RC] t=%lu DRV STOP\n", (unsigned long)nowMs);
+            applyUserDrive(0, 0, 0);
+        }
+    }
+
+    if (rcDriving && (nowMs - rcLastRxMs > WATCHDOG_MS)) {
+        rcDriving = false;
+        emergencyStop(false);
+    }
+    if (rcConnected && (nowMs - rcLastRxMs > 3000)) {
+        rcConnected = false;
+        Serial.println("[RC] Controller disconnected");
+    }
+    if (rcConnected && (nowMs - rcLastLogMs >= 2000)) {
+        rcLastLogMs = nowMs;
+        Serial.printf("[RC] rx=%u/2s drops=%u maxGap=%lums maxLoop=%luus xyz=(%d,%d,%d)\n",
+                      rcRxCount, rcDropCount, (unsigned long)rcMaxGapMs,
+                      (unsigned long)rcMaxLoopUs, curX, curY, outZ);
+        rcRxCount = 0;
+        rcDropCount = 0;
+        rcMaxGapMs = 0;
+        rcMaxLoopUs = 0;
+    }
+
+    if (!stm32OtaBusy && (nowMs - rcLastTelemMs >= 250)) {
+        rcLastTelemMs = nowMs;
+        RcTelemPacket t = {};
+        t.magic = RC_MAGIC;
+        t.type = RC_PKT_TELEM;
+        t.robot_id = MY_RC_TARGET_ID;
+        int32_t bat = M5.Power.getBatteryLevel();
+        t.battery_pct = (int8_t)((bat < 0) ? 0 : (bat > 100 ? 100 : bat));
+        uint8_t fl = 0;
+        if (baseConnected) fl |= RC_STAT_BASE_OK;
+        if (customStm32) fl |= RC_STAT_CUSTOM_A3;
+        if (headingHoldEnabled) fl |= RC_STAT_HH_ON;
+        if (safetyTripped) fl |= RC_STAT_TRIPPED;
+        if (M5.Power.isCharging() == m5::Power_Class::is_charging) fl |= RC_STAT_CHARGING;
+        t.flags = fl;
+        float baseV = (ROBOT_HAS_BASE_BATT && baseConnected) ? robotGetBaseVoltage() : -1.0f;
+        t.base_mv = (baseV > 0.0f) ? (int16_t)lroundf(baseV * 1000.0f) : -1;
+        t.heading_10x = (int16_t)lroundf(headingDeg * 10.0f);
+        t.tilt_10x = (int16_t)lroundf(tiltDeg * 10.0f);
+        t.servo0 = servoAngles[0];
+        t.crc16 = rcCrc16((const uint8_t*)&t, sizeof(t) - sizeof(t.crc16));
+        if (rcConnected && rcCtrlPeerAdded) {
+            esp_now_send(rcCtrlMac, (const uint8_t*)&t, sizeof(t));
+        }
+        if (!rcConnected || (nowMs - rcLastBcastMs >= 1000)) {
+            rcLastBcastMs = nowMs;
+            esp_now_send(RC_BROADCAST_MAC, (const uint8_t*)&t, sizeof(t));
+        }
+    }
+}
+
 void setup() {
     auto cfg = M5.config();
     M5.begin(cfg);
@@ -981,10 +1225,15 @@ void setup() {
 
     calibrateImu();
 
-    WiFi.mode(WIFI_AP);
-    WiFi.softAP(ROBOT_AP_SSID, ROBOT_AP_PASS);
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(false);
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.disconnect(false, true);
+    WiFi.setSleep(false);
+    WiFi.softAP(ROBOT_AP_SSID, ROBOT_AP_PASS, RC_WIFI_CHANNEL);
     IPAddress apIP = WiFi.softAPIP();
-    Serial.printf("[%s] AP Started: %s (%s)\n", ROBOT_NAME, ROBOT_AP_SSID, apIP.toString().c_str());
+    Serial.printf("[%s] AP Started: %s (%s, ch=%u)\n", ROBOT_NAME, ROBOT_AP_SSID, apIP.toString().c_str(), RC_WIFI_CHANNEL);
+    initEspNow();
 
     dnsServer.start(DNS_PORT, "*", apIP);
 
@@ -1011,9 +1260,11 @@ void setup() {
 }
 
 void loop() {
+    uint32_t loopStartUs = micros();
     M5.update();
     dnsServer.processNextRequest();
     server.handleClient();
+    processEspNow();
 
     updateImuAndControl();
 
@@ -1025,16 +1276,7 @@ void loop() {
 
     // Physical button B: Toggle Gripper (RoverC-Pro) or cycle RGB LEDs (BugC2)
     if (M5.BtnB.wasPressed()) {
-        if (ROBOT_HAS_SERVOS) {
-            gripperClosed = !gripperClosed;
-            servoAngles[0] = gripperClosed ? 90 : 10;
-            robotSetServo(0, servoAngles[0]);
-        } else if (ROBOT_HAS_LEDS) {
-            static const uint32_t presets[] = {0x000000, 0x002840, 0x004000, 0x400000, 0x303030};
-            ledPresetIdx = (ledPresetIdx + 1) % 5;
-            ledColors[0] = ledColors[1] = presets[ledPresetIdx];
-            robotSetLeds(ledColors[0], ledColors[1]);
-        }
+        toggleAuxFeature();
         drawScreen(true);
     }
 
@@ -1084,4 +1326,7 @@ void loop() {
             }
         }
     }
+
+    uint32_t loopDt = micros() - loopStartUs;
+    if (loopDt > rcMaxLoopUs) rcMaxLoopUs = loopDt;
 }
