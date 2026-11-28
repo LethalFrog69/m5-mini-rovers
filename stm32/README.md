@@ -2,24 +2,21 @@
 
 Modular PlatformIO (`stm32cube`) firmware for the M5Stack **BugC2** (`STM32F030F4P6`, 16 KB Flash / 4 KB RAM) and **RoverC-Pro** (`STM32F030C8T6`, 64 KB Flash / 8 KB RAM) co-processors, featuring a two-stage smoothed battery ADC driver (BugC2), hardware PWM + auto-detaching servo outputs (RoverC-Pro), live I2C-tunable motor conditioning (deadband, slew-rate limiting, voltage feed-forward), active short-braking, and build profiles for **SEGGER J-Link EDU Mini**, **FLIRC Jeff Probe**, and **I2C IAP Bootloader chaining**.
 
-## Reference Documentation & Schematics (For Antigravity)
+## Reference Documentation & Schematics
 
-Download the schematic PDFs from the **Schematic** section on each official M5Stack documentation page below before modifying `include/board_pins.h`:
+Official M5Stack hardware documentation and reference repositories:
 
 | Target Hardware | Official Documentation & Schematic Source | Reference Firmware / Host Repo |
 | :--- | :--- | :--- |
 | **M5Stack BugC2** | https://docs.m5stack.com/en/app/BugC2 | https://github.com/m5stack/M5Hat-BugC-Internal-FW<br>https://github.com/m5stack/M5Hat-BugC |
 | **M5Stack RoverC-Pro** | https://docs.m5stack.com/en/hat/RoverC-Pro | https://github.com/m5stack/M5-RoverC |
 
-### Antigravity Setup Prompt
-> Fetch the **BugC2** and **RoverC-Pro** schematic PDFs linked under the *Schematic* section of `https://docs.m5stack.com/en/app/BugC2` and `https://docs.m5stack.com/en/hat/RoverC-Pro`, save them into `docs/`, and update `MOTOR_PINS` and `BAT_ADC_*` in `include/board_pins.h` to match the STM32F030 pinout.
-
 ## Architecture & Signal-Conditioning Pipeline
 
 ```text
 +-------------------------------------------------------------------------+
 |                        M5StickC Plus2 (ESP32 Host)                      |
-|                     I2C Master @ 400 kHz (SDA=G0, SCL=G26)              |
+|                     I2C Master @ 100 kHz (SDA=G0, SCL=G26)              |
 +------------------------------------+------------------------------------+
                                      |  I2C Address 0x38
                                      v
@@ -64,7 +61,7 @@ Download the schematic PDFs from the **Schematic** section on each official M5St
 1. **`bugc2_jlink` / `bugc2_jeff_probe`:** Standalone BugC2 full 16 KB @ `0x08000000`.
 2. **`roverc_pro_jlink` / `roverc_pro_jeff_probe`:** Standalone RoverC-Pro full 64 KB @ `0x08000000`.
 3. **`bugc2_bl` / `roverc_pro_bl`:** Bare-metal 2 KB I2C IAP bootloaders (`0x08000000–0x080007FF`).
-4. **`bugc2_app` / `roverc_pro_app`:** OTA-ready apps @ `0x08000800` with SRAM vector remap and `AppMeta_t` + CRC-32 stamping (`scripts/stamp_app.py`), outputting `dist/*_app_ota.bin`, merged `dist/*_combined.hex`/`.bin`, and `Rover/src/bundled_stm32_*.h`.
+4. **`bugc2_app` / `roverc_pro_app`:** OTA-ready apps @ `0x08000800` with SRAM vector remap and `AppMeta_t` + CRC-32 stamping (`scripts/stamp_app.py`), outputting `dist/*_app_ota.bin`, merged `dist/*_combined.hex`/`.bin`, and `../esp32/src/bundled_stm32_*.h`.
 
 ## One-Time Bootloader Install & M5Stick I2C OTA
 
@@ -155,8 +152,8 @@ $pio = "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe"
 @'
 r
 h
-loadbin C:\Local\Development\PlatformIO\bugc2-stm32-fw\backups\roverc_pro_stock_64kb.bin 0x08000000
-verifybin C:\Local\Development\PlatformIO\bugc2-stm32-fw\backups\roverc_pro_stock_64kb.bin 0x08000000
+loadbin backups\roverc_pro_stock_64kb.bin 0x08000000
+verifybin backups\roverc_pro_stock_64kb.bin 0x08000000
 r
 g
 qc
@@ -224,7 +221,7 @@ $pio = "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe"
 Or flash an already-built `.elf` directly with GDB (`load` + `compare-sections` + `kill`):
 ```powershell
 $gdb = "$env:USERPROFILE\.platformio\packages\toolchain-gccarmnoneeabi\bin\arm-none-eabi-gdb.exe"
-& $gdb --batch "C:/Local/Development/PlatformIO/bugc2-stm32-fw/.pio/build/roverc_pro_jeff_probe/firmware.elf" `
+& $gdb --batch ".pio/build/roverc_pro_jeff_probe/firmware.elf" `
   -ex "set confirm off" `
   -ex "target extended-remote \\.\COM7" `
   -ex "monitor swdp_scan" `
@@ -241,7 +238,7 @@ GDB `kill` normally releases the STM32 to run immediately; if the target remains
 ```powershell
 $bin = "$env:USERPROFILE\.platformio\packages\toolchain-gccarmnoneeabi\bin"
 & "$bin\arm-none-eabi-objcopy.exe" -I binary -O ihex --change-addresses 0x08000000 `
-  "C:\Local\Development\PlatformIO\bugc2-stm32-fw\backups\roverc_pro_stock_64kb.bin" `
+  "backups\roverc_pro_stock_64kb.bin" `
   "C:\Temp\roverc_pro_stock.hex"
 
 & "$bin\arm-none-eabi-gdb.exe" --batch "C:/Temp/roverc_pro_stock.hex" `
