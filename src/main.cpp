@@ -32,6 +32,14 @@ static uint32_t lastScreenMs = 0;
 static uint32_t lastPowerLogMs = 0;
 static bool gripperClosed = true;
 static bool baseConnected = false;
+static bool customStm32 = false;
+static uint8_t tuneBrake = 0;
+static uint8_t tuneDeadband = 0;
+static uint8_t tuneSlew = 100;
+static uint8_t tuneVcomp = 0;
+static uint8_t tuneVnom20x = 74;
+static uint8_t tuneAdcFilt = 4;
+static bool tuneInitialized = false;
 
 // IMU state & calibration
 static bool imuReady = false;
@@ -322,15 +330,49 @@ static const char* getChargeStateStr(m5::Power_Class::is_charging_t st, int32_t 
     return "";
 }
 
+static void syncCustomStm32() {
+    if (!baseConnected) {
+        customStm32 = false;
+        return;
+    }
+    customStm32 = robotDetectCustomFw();
+    if (customStm32) {
+        if (!tuneInitialized) {
+            robotReadReg8(STM32_REG_BRAKE, &tuneBrake);
+            robotReadReg8(STM32_REG_DEADBAND, &tuneDeadband);
+            robotReadReg8(STM32_REG_SLEW, &tuneSlew);
+            robotReadReg8(STM32_REG_VCOMP, &tuneVcomp);
+            robotReadReg8(STM32_REG_VNOM, &tuneVnom20x);
+            robotReadReg8(STM32_REG_ADC_FILT, &tuneAdcFilt);
+            tuneInitialized = true;
+        } else {
+            robotWriteReg8(STM32_REG_BRAKE, tuneBrake);
+            robotWriteReg8(STM32_REG_DEADBAND, tuneDeadband);
+            robotWriteReg8(STM32_REG_SLEW, tuneSlew);
+            robotWriteReg8(STM32_REG_VCOMP, tuneVcomp);
+            robotWriteReg8(STM32_REG_VNOM, tuneVnom20x);
+            robotWriteReg8(STM32_REG_ADC_FILT, tuneAdcFilt);
+        }
+        Serial.printf("[%s] STM32 FW: Custom 0xA3 (brake=%u db=%u slew=%u vcomp=%u vnom=%.2fV filt=%u)\n",
+                      ROBOT_NAME, tuneBrake, tuneDeadband, tuneSlew, tuneVcomp, tuneVnom20x / 20.0f, tuneAdcFilt);
+    } else {
+        Serial.printf("[%s] STM32 FW: Stock\n", ROBOT_NAME);
+    }
+}
+
 static void updateBaseStatus(bool force = false) {
     if (!force && (curX != 0 || curY != 0 || curZ != 0 || autoTurnActive)) {
         return;
     }
     Wire.beginTransmission(0x38);
     bool alive = (Wire.endTransmission() == 0);
-    if (alive != baseConnected) {
+    bool changed = (alive != baseConnected);
+    if (changed) {
         baseConnected = alive;
         Serial.printf("[%s] I2C Base (0x38): %s\n", ROBOT_NAME, baseConnected ? "CONNECTED" : "DISCONNECTED");
+    }
+    if (force || changed) {
+        syncCustomStm32();
     }
 }
 
@@ -408,6 +450,7 @@ static void drawScreen(bool force = false) {
     static int8_t lastX = 127, lastY = 127, lastZ = 127;
     static uint8_t lastS0 = 255;
     static bool lastBase = false;
+    static bool lastCustomFw = false;
     static int lastHdg = -999;
     static int lastTilt = -999;
     static bool lastTrip = false;
@@ -433,6 +476,7 @@ static void drawScreen(bool force = false) {
         curX == lastX && curY == lastY && outZ == lastZ &&
         servoAngles[0] == lastS0 &&
         baseConnected == lastBase &&
+        customStm32 == lastCustomFw &&
         hdgInt == lastHdg &&
         tiltInt == lastTilt &&
         safetyTripped == lastTrip) {
@@ -447,6 +491,7 @@ static void drawScreen(bool force = false) {
     lastX = curX; lastY = curY; lastZ = outZ;
     lastS0 = servoAngles[0];
     lastBase = baseConnected;
+    lastCustomFw = customStm32;
     lastHdg = hdgInt;
     lastTilt = tiltInt;
     lastTrip = safetyTripped;
@@ -474,7 +519,7 @@ static void drawScreen(bool force = false) {
 
     disp.setTextColor(baseConnected ? TFT_GREEN : TFT_RED, TFT_BLACK);
     disp.setCursor(4, 112);
-    disp.printf("Base: %-10s", baseConnected ? "OK (0x38)" : "NOT FOUND");
+    disp.printf("Base: %-10s", baseConnected ? (customStm32 ? "OK (0xA3)" : "OK (0x38)") : "NOT FOUND");
 
     disp.setTextColor(TFT_SKYBLUE, TFT_BLACK);
     disp.setCursor(4, 128);
@@ -599,6 +644,54 @@ static void handleLed() {
     server.send(200, "application/json", "{\"ok\":true}");
 }
 
+static void handleTuning() {
+    if (!customStm32) {
+        server.send(400, "application/json", "{\"ok\":false}");
+        return;
+    }
+    if (server.hasArg("brake")) {
+        int v = server.arg("brake").toInt();
+        tuneBrake = (v != 0) ? 1 : 0;
+        robotWriteReg8(STM32_REG_BRAKE, tuneBrake);
+    }
+    if (server.hasArg("db")) {
+        int v = server.arg("db").toInt();
+        if (v < 0) v = 0;
+        if (v > 60) v = 60;
+        tuneDeadband = static_cast<uint8_t>(v);
+        robotWriteReg8(STM32_REG_DEADBAND, tuneDeadband);
+    }
+    if (server.hasArg("slew")) {
+        int v = server.arg("slew").toInt();
+        if (v < 1) v = 1;
+        if (v > 100) v = 100;
+        tuneSlew = static_cast<uint8_t>(v);
+        robotWriteReg8(STM32_REG_SLEW, tuneSlew);
+    }
+    if (server.hasArg("vcomp")) {
+        int v = server.arg("vcomp").toInt();
+        tuneVcomp = (v != 0) ? 1 : 0;
+        robotWriteReg8(STM32_REG_VCOMP, tuneVcomp);
+    }
+    if (server.hasArg("vnom")) {
+        int v = server.arg("vnom").toInt();
+        if (v < 60) v = 60;
+        if (v > 84) v = 84;
+        tuneVnom20x = static_cast<uint8_t>(v);
+        robotWriteReg8(STM32_REG_VNOM, tuneVnom20x);
+    }
+    if (server.hasArg("filt")) {
+        int v = server.arg("filt").toInt();
+        if (v < 1) v = 1;
+        if (v > 7) v = 7;
+        tuneAdcFilt = static_cast<uint8_t>(v);
+        robotWriteReg8(STM32_REG_ADC_FILT, tuneAdcFilt);
+    }
+    Serial.printf("[TUNE] brake=%u db=%u slew=%u vcomp=%u vnom=%.2fV filt=%u\n",
+                  tuneBrake, tuneDeadband, tuneSlew, tuneVcomp, tuneVnom20x / 20.0f, tuneAdcFilt);
+    server.send(200, "application/json", "{\"ok\":true}");
+}
+
 static void handleStatus() {
     int32_t bat = M5.Power.getBatteryLevel();
     auto chg = M5.Power.isCharging();
@@ -607,13 +700,14 @@ static void handleStatus() {
     const char* chgStr = getChargeStateStr(chg, bat, vbusMv);
     float baseV = (ROBOT_HAS_BASE_BATT && baseConnected) ? robotGetBaseVoltage() : -1.0f;
 
-    char buf[420];
+    char buf[540];
     snprintf(buf, sizeof(buf),
              "{\"robot\":\"%s\",\"has_servos\":%s,\"has_leds\":%s,"
              "\"battery\":%ld,\"charge\":\"%s\",\"current_ma\":%ld,\"base_v\":%.2f,"
              "\"x\":%d,\"y\":%d,\"z\":%d,\"s0\":%u,\"s1\":%u,\"clients\":%d,"
              "\"imu\":%s,\"heading\":%.1f,\"pitch\":%.1f,\"roll\":%.1f,\"tilt\":%.1f,"
-             "\"hh\":%s,\"safe\":%s,\"tripped\":%s,\"reason\":\"%s\",\"turning\":%s}",
+             "\"hh\":%s,\"safe\":%s,\"tripped\":%s,\"reason\":\"%s\",\"turning\":%s,"
+             "\"custom_fw\":%s,\"brake\":%u,\"db\":%u,\"slew\":%u,\"vcomp\":%u,\"vnom\":%u,\"filt\":%u}",
              ROBOT_NAME,
              ROBOT_HAS_SERVOS ? "true" : "false",
              ROBOT_HAS_LEDS ? "true" : "false",
@@ -624,7 +718,9 @@ static void handleStatus() {
              safetyEnabled ? "true" : "false",
              safetyTripped ? "true" : "false",
              safetyReason,
-             autoTurnActive ? "true" : "false");
+             autoTurnActive ? "true" : "false",
+             customStm32 ? "true" : "false",
+             tuneBrake, tuneDeadband, tuneSlew, tuneVcomp, tuneVnom20x, tuneAdcFilt);
     server.send(200, "application/json", buf);
 }
 
@@ -707,6 +803,7 @@ void setup() {
     server.on("/api/config", HTTP_POST, handleConfig);
     server.on("/api/servo", HTTP_POST, handleServo);
     server.on("/api/led", HTTP_POST, handleLed);
+    server.on("/api/tuning", HTTP_POST, handleTuning);
     server.on("/api/status", HTTP_GET, handleStatus);
     server.onNotFound(handleNotFound);
     server.begin();

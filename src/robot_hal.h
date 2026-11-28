@@ -45,7 +45,8 @@
   static inline void robotSetServo(uint8_t, uint8_t) {}
 
   static inline void robotSetLeds(uint32_t leftRgb, uint32_t rightRgb) {
-      bugc.setAllLedColor(leftRgb, rightRgb);
+      // M5HatBugC idx 0 (LED1) is on physical right and idx 1 (LED2) is on physical left
+      bugc.setAllLedColor(rightRgb, leftRgb);
   }
 
   static inline float robotGetBaseVoltage() {
@@ -88,3 +89,35 @@
       return -1.0f;
   }
 #endif
+
+// Custom STM32 co-processor registers (firmware signature 0xFE == 0xA3)
+static constexpr uint8_t STM32_I2C_ADDR      = 0x38;
+static constexpr uint8_t STM32_REG_BRAKE     = 0x04;
+static constexpr uint8_t STM32_REG_DEADBAND  = 0x05;
+static constexpr uint8_t STM32_REG_SLEW      = 0x06;
+static constexpr uint8_t STM32_REG_VCOMP     = 0x07;
+static constexpr uint8_t STM32_REG_VNOM      = 0x08;
+static constexpr uint8_t STM32_REG_ADC_FILT  = 0x09;
+static constexpr uint8_t STM32_REG_FW_VER    = 0xFE;
+static constexpr uint8_t STM32_CUSTOM_FW_SIG = 0xA3;
+
+static inline bool robotReadReg8(uint8_t reg, uint8_t* val) {
+    Wire.beginTransmission(STM32_I2C_ADDR);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom(STM32_I2C_ADDR, (uint8_t)1) != 1) return false;
+    *val = Wire.read();
+    return true;
+}
+
+static inline bool robotWriteReg8(uint8_t reg, uint8_t val) {
+    Wire.beginTransmission(STM32_I2C_ADDR);
+    Wire.write(reg);
+    Wire.write(val);
+    return Wire.endTransmission() == 0;
+}
+
+static inline bool robotDetectCustomFw() {
+    uint8_t ver = 0;
+    return robotReadReg8(STM32_REG_FW_VER, &ver) && (ver == STM32_CUSTOM_FW_SIG);
+}

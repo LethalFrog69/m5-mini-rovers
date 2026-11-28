@@ -140,6 +140,7 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   .slider-row span { min-width: 42px; text-align: right; font-variant-numeric: tabular-nums; font-size: 0.85rem; }
 
   .preset-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 10px; }
+  .preset-row3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
   .led-pickers { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
   .led-pickers label {
     display: flex; align-items: center; justify-content: space-between;
@@ -287,6 +288,37 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
       <button class="sm" onclick="setLeds('005000','005000')">Green</button>
       <button class="sm" onclick="setLeds('600000','000060')">R / B</button>
       <button class="sm" onclick="setLeds('404040','404040')">White</button>
+    </div>
+  </div>
+
+  <div id="tuneCard" class="card hidden">
+    <div class="section-title">
+      <span>STM32 Motor Tuning (0xA3)</span>
+      <button class="sm" onclick="applyTunePreset(0,0,100,0,4)">Reset</button>
+    </div>
+    <div class="toggle-row" style="margin-top:0; margin-bottom:10px;">
+      <button id="btnBrake" class="sm" onclick="toggleBrake()">Active Brake: OFF</button>
+      <button id="btnVcomp" class="sm" onclick="toggleVcomp()">Volt Comp: OFF</button>
+    </div>
+    <div class="slider-row">
+      <label for="tuneDb">Deadband</label>
+      <input id="tuneDb" type="range" min="0" max="60" value="0">
+      <span id="tuneDbVal">0%</span>
+    </div>
+    <div class="slider-row">
+      <label for="tuneSlew">Slew Ramp</label>
+      <input id="tuneSlew" type="range" min="1" max="100" value="100">
+      <span id="tuneSlewVal">Instant</span>
+    </div>
+    <div class="slider-row">
+      <label for="tuneFilt">ADC Filter</label>
+      <input id="tuneFilt" type="range" min="1" max="7" value="4">
+      <span id="tuneFiltVal">4</span>
+    </div>
+    <div class="preset-row3">
+      <button class="sm" onclick="applyTunePreset(0,0,100,0,4)">Stock</button>
+      <button class="sm" onclick="applyTunePreset(1,8,12,1,4)">Smooth</button>
+      <button class="sm" onclick="applyTunePreset(1,12,45,1,4)">Snappy</button>
     </div>
   </div>
 </div>
@@ -645,6 +677,67 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
     });
   });
 
+  const tuneCard = document.getElementById('tuneCard');
+  const btnBrake = document.getElementById('btnBrake');
+  const btnVcomp = document.getElementById('btnVcomp');
+  const tuneDb = document.getElementById('tuneDb');
+  const tuneDbVal = document.getElementById('tuneDbVal');
+  const tuneSlew = document.getElementById('tuneSlew');
+  const tuneSlewVal = document.getElementById('tuneSlewVal');
+  const tuneFilt = document.getElementById('tuneFilt');
+  const tuneFiltVal = document.getElementById('tuneFiltVal');
+
+  let tuneState = { brake: 0, db: 0, slew: 100, vcomp: 0, filt: 4 };
+  let tuneBusy = false;
+
+  function renderTuning() {
+    btnBrake.textContent = `Active Brake: ${tuneState.brake ? 'ON' : 'OFF'}`;
+    btnBrake.classList.toggle('on', !!tuneState.brake);
+    btnVcomp.textContent = `Volt Comp: ${tuneState.vcomp ? 'ON' : 'OFF'}`;
+    btnVcomp.classList.toggle('on', !!tuneState.vcomp);
+    tuneDb.value = tuneState.db;
+    tuneDbVal.textContent = `${tuneState.db}%`;
+    tuneSlew.value = tuneState.slew;
+    tuneSlewVal.textContent = (tuneState.slew >= 100) ? 'Instant' : `${tuneState.slew}%/10ms`;
+    tuneFilt.value = tuneState.filt;
+    tuneFiltVal.textContent = String(tuneState.filt);
+  }
+
+  function sendTuning(params) {
+    Object.assign(tuneState, params);
+    renderTuning();
+    const q = Object.keys(params).map(k => `${k}=${params[k]}`).join('&');
+    fetch(`/api/tuning?${q}`, { method: 'POST' }).catch(() => {});
+  }
+
+  function toggleBrake() { sendTuning({ brake: tuneState.brake ? 0 : 1 }); }
+  function toggleVcomp() { sendTuning({ vcomp: tuneState.vcomp ? 0 : 1 }); }
+  function applyTunePreset(brake, db, slew, vcomp, filt) {
+    tuneBusy = false;
+    sendTuning({ brake, db, slew, vcomp, filt });
+  }
+
+  [
+    [tuneDb, 'db', v => `${v}%`],
+    [tuneSlew, 'slew', v => (v >= 100 ? 'Instant' : `${v}%/10ms`)],
+    [tuneFilt, 'filt', v => String(v)]
+  ].forEach(([el, key, fmt]) => {
+    const lbl = document.getElementById(el.id + 'Val');
+    el.addEventListener('pointerdown', () => { tuneBusy = true; });
+    el.addEventListener('input', () => {
+      tuneBusy = true;
+      const v = parseInt(el.value, 10);
+      tuneState[key] = v;
+      lbl.textContent = fmt(v);
+    });
+    el.addEventListener('change', () => {
+      tuneBusy = false;
+      sendTuning({ [key]: parseInt(el.value, 10) });
+    });
+    el.addEventListener('pointerup', () => { tuneBusy = false; });
+    el.addEventListener('pointercancel', () => { tuneBusy = false; });
+  });
+
   let statusBusy = false;
   async function pollStatus() {
     if (statusBusy) return;
@@ -658,6 +751,11 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
         document.title = d.robot + ' Control';
         servoCard.classList.toggle('hidden', !d.has_servos);
         ledCard.classList.toggle('hidden', !d.has_leds);
+        tuneCard.classList.toggle('hidden', !d.custom_fw);
+        if (d.custom_fw && !tuneBusy) {
+          tuneState = { brake: d.brake, db: d.db, slew: d.slew, vcomp: d.vcomp, filt: d.filt };
+          renderTuning();
+        }
 
         let batTxt = `Bat: ${d.battery}%`;
         if (d.charge) {
