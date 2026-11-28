@@ -1,3 +1,4 @@
+#ifndef ROBOT_ROVERC_PRO
 #include "battery_adc.h"
 #include "board_pins.h"
 #include "registers.h"
@@ -73,3 +74,4 @@ void Battery_ADC_Update(void) {
 
     g_state.battery_adc = (uint16_t)(filtered_adc >> active_shift);
 }
+#endif

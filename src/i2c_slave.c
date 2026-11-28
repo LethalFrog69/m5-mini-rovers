@@ -2,7 +2,7 @@
 #include "board_pins.h"
 #include "registers.h"
 
-I2C_HandleTypeDef hi2c1;
+I2C_HandleTypeDef hi2c_slave;
 
 static uint8_t rx_byte = 0;
 static uint8_t tx_byte = 0;
@@ -10,29 +10,34 @@ static uint8_t reg_ptr = 0;
 static bool    got_reg = false;
 
 void I2C_Slave_Init(void) {
+#ifdef ROBOT_ROVERC_PRO
+    __HAL_RCC_I2C2_CLK_ENABLE();
+    __HAL_RCC_GPIOB_CLK_ENABLE();
+#else
     __HAL_RCC_I2C1_CLK_ENABLE();
     __HAL_RCC_GPIOA_CLK_ENABLE();
+#endif
 
     GPIO_InitTypeDef gpio = {0};
     gpio.Pin       = I2C_SCL_PIN | I2C_SDA_PIN;
     gpio.Mode      = GPIO_MODE_AF_OD;
     gpio.Pull      = GPIO_PULLUP;
     gpio.Speed     = GPIO_SPEED_FREQ_HIGH;
-    gpio.Alternate = GPIO_AF4_I2C1;
+    gpio.Alternate = I2C_GPIO_AF;
     HAL_GPIO_Init(I2C_GPIO_PORT, &gpio);
 
-    hi2c1.Instance              = I2C1;
-    hi2c1.Init.Timing           = 0x0000020B; // 400 kHz Fast-Mode @ 8 MHz HSI (default I2C1SW)
-    hi2c1.Init.OwnAddress1      = I2C_SLAVE_ADDR;
-    hi2c1.Init.AddressingMode   = I2C_ADDRESSINGMODE_7BIT;
-    hi2c1.Init.DualAddressMode  = I2C_DUALADDRESS_DISABLE;
-    hi2c1.Init.GeneralCallMode  = I2C_GENERALCALL_DISABLE;
-    hi2c1.Init.NoStretchMode    = I2C_NOSTRETCH_DISABLE;
-    HAL_I2C_Init(&hi2c1);
+    hi2c_slave.Instance              = I2C_INSTANCE;
+    hi2c_slave.Init.Timing           = I2C_TIMING_REG;
+    hi2c_slave.Init.OwnAddress1      = I2C_SLAVE_ADDR;
+    hi2c_slave.Init.AddressingMode   = I2C_ADDRESSINGMODE_7BIT;
+    hi2c_slave.Init.DualAddressMode  = I2C_DUALADDRESS_DISABLE;
+    hi2c_slave.Init.GeneralCallMode  = I2C_GENERALCALL_DISABLE;
+    hi2c_slave.Init.NoStretchMode    = I2C_NOSTRETCH_DISABLE;
+    HAL_I2C_Init(&hi2c_slave);
 
-    HAL_NVIC_SetPriority(I2C1_IRQn, 0, 0);
-    HAL_NVIC_EnableIRQ(I2C1_IRQn);
-    HAL_I2C_EnableListen_IT(&hi2c1);
+    HAL_NVIC_SetPriority(I2C_IRQ_NUM, 0, 0);
+    HAL_NVIC_EnableIRQ(I2C_IRQ_NUM);
+    HAL_I2C_EnableListen_IT(&hi2c_slave);
 }
 
 void HAL_I2C_AddrCallback(I2C_HandleTypeDef *hi2c, uint8_t dir, uint16_t addr) {

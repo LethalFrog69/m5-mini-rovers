@@ -3,8 +3,12 @@
 #include "registers.h"
 #include "i2c_slave.h"
 #include "motor_pwm.h"
-#include "battery_adc.h"
-#include "ws2812.h"
+#ifdef ROBOT_ROVERC_PRO
+  #include "servo_pwm.h"
+#else
+  #include "battery_adc.h"
+  #include "ws2812.h"
+#endif
 
 #define FAILSAFE_TIMEOUT_MS 700U
 
@@ -48,14 +52,23 @@ int main(void) {
     SystemClock_48MHz_Config();
 
     Registers_Init();
+#ifdef ROBOT_ROVERC_PRO
+    Servo_PWM_Init();
+#else
     WS2812_Init();
     Battery_ADC_Init();
+#endif
     Motor_PWM_Init();
     I2C_Slave_Init();
 
+#ifndef ROBOT_ROVERC_PRO
     uint8_t adc_skip_ticks = 0;
+#endif
 
     while (1) {
+#ifdef ROBOT_ROVERC_PRO
+        Servo_PWM_UpdateIdle();
+#else
         // 1. Service WS2812C LED updates outside ISRs, then let PA0 RC settle before ADC
         if (g_state.led_dirty) {
             uint32_t grb_copy[WS2812_NUM_LEDS];
@@ -73,12 +86,13 @@ int main(void) {
             // 2. Sample and smooth battery voltage before running voltage compensation
             Battery_ADC_Update();
         }
+#endif
 
-        // 3. Hardware failsafe: stop motors if ESP32 host stops communicating
+        // Hardware failsafe: stop motors if ESP32 host stops communicating
         if ((HAL_GetTick() - g_state.last_i2c_ms) > FAILSAFE_TIMEOUT_MS) {
             Motor_EmergencyStop();
         } else {
-            // 4. Apply live-tunable deadband, slew ramp, and voltage compensation
+            // Apply live-tunable deadband, slew ramp, and voltage compensation
             Motor_Conditioning_Step();
         }
 

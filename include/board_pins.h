@@ -1,11 +1,35 @@
 #pragma once
 #include "stm32f0xx_hal.h"
 
-// I2C1 Slave Pins (Fixed on STM32F030F4P6)
+#ifdef ROBOT_ROVERC_PRO
+
+// I2C2 Slave Pins (Verified on RoverC-Pro STM32F030C8T6)
+#define I2C_INSTANCE        I2C2
+#define I2C_SLAVE_ADDR      (0x38 << 1)
+#define I2C_SCL_PIN         GPIO_PIN_10  // PB10
+#define I2C_SDA_PIN         GPIO_PIN_11  // PB11
+#define I2C_GPIO_PORT       GPIOB
+#define I2C_GPIO_AF         GPIO_AF1_I2C2
+#define I2C_TIMING_REG      0x20303E5DU  // 48 MHz PCLK1 (stock TIMINGR)
+#define I2C_IRQ_NUM         I2C2_IRQn
+
+// Servo Outputs (50 Hz via TIM6 10us ISR)
+#define SERVO0_PORT         GPIOB
+#define SERVO0_PIN          GPIO_PIN_12
+#define SERVO1_PORT         GPIOB
+#define SERVO1_PIN          GPIO_PIN_13
+
+#else
+
+// I2C1 Slave Pins (BugC2 STM32F030F4P6)
+#define I2C_INSTANCE        I2C1
 #define I2C_SLAVE_ADDR      (0x38 << 1)
 #define I2C_SCL_PIN         GPIO_PIN_9   // PA9
 #define I2C_SDA_PIN         GPIO_PIN_10  // PA10
 #define I2C_GPIO_PORT       GPIOA
+#define I2C_GPIO_AF         GPIO_AF4_I2C1
+#define I2C_TIMING_REG      0x0000020BU  // 400 kHz Fast-Mode @ 8 MHz HSI
+#define I2C_IRQ_NUM         I2C1_IRQn
 
 // Multiplexed Battery ADC + WS2812C-2020 LED Pin (SCH_BugC2_V1.0.pdf)
 // PA0 connects to WS2812C DI directly and to 100K/51K battery divider via 330R R11
@@ -33,3 +57,5 @@ static const MotorPinMap_t MOTOR_PINS[4] = {
     { GPIOA, GPIO_PIN_1, GPIOA, GPIO_PIN_7 }, // Motor 2 (U4/P3): IA=PA1, IB=PA7
     { GPIOA, GPIO_PIN_6, GPIOA, GPIO_PIN_5 }, // Motor 3 (U5/P4): IA=PA6, IB=PA5
 };
+
+#endif

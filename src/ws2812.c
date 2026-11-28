@@ -1,3 +1,4 @@
+#ifndef ROBOT_ROVERC_PRO
 #include "ws2812.h"
 #include "board_pins.h"
 
@@ -63,3 +64,4 @@ void WS2812_Show(const uint32_t grb[2]) {
     for (volatile uint32_t d = 0; d < 3000U; d++) {}
     ws2812_set_analog();
 }
+#endif
