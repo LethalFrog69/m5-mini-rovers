@@ -45,7 +45,7 @@ typedef struct __attribute__((packed)) {
     uint8_t  robot_id;     // RC_TARGET_ROVERC or RC_TARGET_BUGC2
     int8_t   battery_pct;  // 0..100
     uint8_t  flags;        // RC_STAT_*
-    int16_t  base_mv;      // BugC2 16350 mV (-1 if N/A)
+    int16_t  base_mv;      // BugC2 16340 mV (-1 if N/A)
     int16_t  heading_10x;  // Heading deg * 10
     int16_t  tilt_10x;     // Tilt deg * 10
     uint8_t  servo0;       // Gripper angle (0..180)

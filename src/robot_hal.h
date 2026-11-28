@@ -24,7 +24,7 @@
   }
 
   static inline bool robotBegin() {
-      return bugc.begin(&Wire, BUGC_DEFAULT_I2C_ADDR, 0, 26, 400000U);
+      return bugc.begin(&Wire, BUGC_DEFAULT_I2C_ADDR, 0, 26, 100000U);
   }
 
   static inline void robotSetSpeed(int8_t x, int8_t y, int8_t z) {
@@ -51,9 +51,21 @@
   }
 
   static inline float robotGetBaseVoltage() {
-      uint16_t raw = bugc.getRawAdc12Bit();
-      if (raw == 0 || raw == 0xFFFF) return -1.0f;
-      return (static_cast<float>(raw) / 4095.0f * 3.3f) * 2.960784f;
+      for (int attempt = 0; attempt < 2; attempt++) {
+          Wire.beginTransmission(BUGC_DEFAULT_I2C_ADDR);
+          Wire.write(BUGC_ADC_12BIT_REG);
+          if (Wire.endTransmission(false) == 0 &&
+              Wire.requestFrom((uint8_t)BUGC_DEFAULT_I2C_ADDR, (uint8_t)2) == 2) {
+              uint8_t lo = Wire.read();
+              uint8_t hi = Wire.read();
+              uint16_t raw = static_cast<uint16_t>(lo | (hi << 8));
+              if (raw > 0 && raw <= 4095) {
+                  return (static_cast<float>(raw) / 4095.0f * 3.3f) * 2.960784f;
+              }
+          }
+          delay(2);
+      }
+      return -1.0f;
   }
 
 #else

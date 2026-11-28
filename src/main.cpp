@@ -442,8 +442,15 @@ static void updateBaseStatus(bool force = false) {
     if (!force && (stm32OtaBusy || curX != 0 || curY != 0 || curZ != 0 || autoTurnActive)) {
         return;
     }
-    Wire.beginTransmission(0x38);
-    bool alive = (Wire.endTransmission() == 0);
+    bool alive = false;
+    for (int attempt = 0; attempt < 3; attempt++) {
+        Wire.beginTransmission(0x38);
+        if (Wire.endTransmission() == 0) {
+            alive = true;
+            break;
+        }
+        if (attempt < 2) delay(2);
+    }
     bool changed = (alive != baseConnected);
     if (changed) {
         baseConnected = alive;
@@ -482,7 +489,7 @@ static void logPowerTelemetry() {
                       axp.getEXTEN() ? 1 : 0);
     } else {
         float baseV = (ROBOT_HAS_BASE_BATT && baseConnected) ? robotGetBaseVoltage() : -1.0f;
-        Serial.printf("[PWR] bat=%3ld%% (%.3fV) %s | 16350=%.2fV\n",
+        Serial.printf("[PWR] bat=%3ld%% (%.3fV) %s | 16340=%.2fV\n",
                       (long)bat,
                       batMv / 1000.0f,
                       chgStr,
@@ -595,7 +602,7 @@ static void drawScreen(bool force) {
     disp.printf("Bat:%3ld%% %-4s ", (long)bat, chgStr);
     disp.setCursor(4, 98);
     if (ROBOT_HAS_BASE_BATT && baseV > 0.0f) {
-        disp.printf("16350: %.2fV  ", baseV);
+        disp.printf("16340: %.2fV  ", baseV);
     } else {
         disp.printf("Cur:%+4ldmA    ", (long)curDisplayMa);
     }
