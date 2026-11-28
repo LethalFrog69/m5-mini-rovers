@@ -146,6 +146,8 @@ $pio = "$env:USERPROFILE\.platformio\penv\Scripts\pio.exe"
 ```
 
 #### 4. Restore Stock Firmware from `backups/`
+*(Local `backups/` dumps are gitignored — capture your board's stock flash first using Step 2 above.)*
+
 ```powershell
 # BugC2: backups\bugc2_stock_16kb.bin (-Device STM32F030F4)
 # RoverC-Pro: backups\roverc_pro_stock_64kb.bin (-Device STM32F030C8)
@@ -234,7 +236,7 @@ GDB `kill` normally releases the STM32 to run immediately; if the target remains
 
 #### 4. Restore Stock Firmware from `backups/`
 > [!NOTE]
-> Do **not** use GDB's `restore` command to write STM32 flash — Black Magic Probe only programs flash via GDB `load`. Convert the raw `.bin` backup into an Intel HEX file first with `arm-none-eabi-objcopy`:
+> Local `backups/` dumps are gitignored — capture your board's stock flash first using Step 2 above. Do **not** use GDB's `restore` command to write STM32 flash — Black Magic Probe only programs flash via GDB `load`. Convert the raw `.bin` backup into an Intel HEX file first with `arm-none-eabi-objcopy`:
 ```powershell
 $bin = "$env:USERPROFILE\.platformio\packages\toolchain-gccarmnoneeabi\bin"
 & "$bin\arm-none-eabi-objcopy.exe" -I binary -O ihex --change-addresses 0x08000000 `
