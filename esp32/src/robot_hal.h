@@ -14,6 +14,14 @@
   static constexpr uint8_t ROBOT_STM32_BOARD_ID = 0x42; // 'B'
   static constexpr float ROBOT_TURN_MAX_CMD = 28.0f;
   static constexpr float ROBOT_TURN_MIN_CMD = 13.0f;
+  static constexpr float ROBOT_IMPACT_G = 2.8f;
+  static constexpr float ROBOT_HH_KP = 0.85f;
+  static constexpr float ROBOT_HH_KD = 0.06f;
+  static constexpr float ROBOT_HH_MAX_Z = 18.0f;
+  static constexpr float ROBOT_MANUAL_YAW_RATE_PER_Z = 4.0f;
+  static constexpr float ROBOT_MANUAL_YAW_MAX_DPS = 160.0f;
+  static constexpr float ROBOT_MANUAL_YAW_DAMP = 0.22f;
+  static constexpr uint8_t ROBOT_DEFAULT_SLEW = 15;
 
   static M5HatBugC bugc;
 
@@ -81,6 +89,14 @@
   static constexpr uint8_t ROBOT_STM32_BOARD_ID = 0x52; // 'R'
   static constexpr float ROBOT_TURN_MAX_CMD = 42.0f;
   static constexpr float ROBOT_TURN_MIN_CMD = 17.0f;
+  static constexpr float ROBOT_IMPACT_G = 2.2f;
+  static constexpr float ROBOT_HH_KP = 1.3f;
+  static constexpr float ROBOT_HH_KD = 0.08f;
+  static constexpr float ROBOT_HH_MAX_Z = 30.0f;
+  static constexpr float ROBOT_MANUAL_YAW_RATE_PER_Z = 0.0f;
+  static constexpr float ROBOT_MANUAL_YAW_MAX_DPS = 0.0f;
+  static constexpr float ROBOT_MANUAL_YAW_DAMP = 0.0f;
+  static constexpr uint8_t ROBOT_DEFAULT_SLEW = 100;
 
   static M5_RoverC roverc;
 

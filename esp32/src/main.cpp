@@ -23,8 +23,7 @@ static const byte DNS_PORT = 53;
 static const uint32_t WATCHDOG_MS = 600;
 static const uint32_t IMU_INTERVAL_MS = 10;      // 100 Hz IMU loop
 static const uint32_t AUTO_TURN_TIMEOUT_MS = 3500;
-static const float TILT_LIMIT_DEG = 42.0f;       // Tip-over threshold
-static const float IMPACT_JERK_G = 1.85f;        // Collision delta-accel threshold
+static const float TILT_LIMIT_DEG = 45.0f;       // Tip-over threshold
 
 WebServer server(80);
 DNSServer dnsServer;
@@ -79,7 +78,9 @@ static uint32_t rcMaxLoopUs = 0;
 static bool imuReady = false;
 static float gyroBiasX = 0.0f, gyroBiasY = 0.0f, gyroBiasZ = 0.0f;
 static float upX = 0.0f, upY = 0.0f, upZ = 1.0f;
-static float prevAx = 0.0f, prevAy = 0.0f, prevAz = 1.0f;
+static float emaHx = 0.0f, emaHy = 0.0f, emaHz = 0.0f;
+static uint32_t lastCmdStepMs = 0;
+static uint32_t postTurnUntilMs = 0;
 static float headingDeg = 0.0f;   // 0..360, clockwise positive
 static float yawRateCW = 0.0f;    // deg/s, clockwise positive
 static float pitchDeg = 0.0f;
@@ -123,11 +124,29 @@ static void sendMotorsRaw(int8_t x, int8_t y, int8_t z) {
     robotSetSpeed(x, y, z);
 }
 
+static int8_t computeManualYaw(int8_t z) {
+    if (z == 0 || !imuReady || ROBOT_MANUAL_YAW_RATE_PER_Z <= 0.0f) return z;
+    float tgtRate = static_cast<float>(z) * ROBOT_MANUAL_YAW_RATE_PER_Z;
+    if (tgtRate > ROBOT_MANUAL_YAW_MAX_DPS)  tgtRate = ROBOT_MANUAL_YAW_MAX_DPS;
+    if (tgtRate < -ROBOT_MANUAL_YAW_MAX_DPS) tgtRate = -ROBOT_MANUAL_YAW_MAX_DPS;
+
+    float out = static_cast<float>(z);
+    if (z > 0 && yawRateCW > tgtRate) {
+        out -= (yawRateCW - tgtRate) * ROBOT_MANUAL_YAW_DAMP;
+        if (out < 0.0f) out = 0.0f;
+    } else if (z < 0 && yawRateCW < tgtRate) {
+        out -= (yawRateCW - tgtRate) * ROBOT_MANUAL_YAW_DAMP;
+        if (out > 0.0f) out = 0.0f;
+    }
+    return clampSpeed(static_cast<int>(roundf(out)));
+}
+
 static void emergencyStop(bool clearSafety = false) {
     curX = 0;
     curY = 0;
     curZ = 0;
     autoTurnActive = false;
+    postTurnUntilMs = 0;
     if (clearSafety) {
         safetyTripped = false;
         safetyReason = "";
@@ -141,8 +160,18 @@ static void applyUserDrive(int8_t x, int8_t y, int8_t z) {
     }
     if (safetyTripped) {
         curX = 0; curY = 0; curZ = 0;
+        postTurnUntilMs = 0;
         sendMotorsRaw(0, 0, 0);
         return;
+    }
+    int stepMag = abs((int)x - (int)curX) + abs((int)y - (int)curY) + abs((int)z - (int)curZ);
+    if (stepMag >= 25) {
+        lastCmdStepMs = millis();
+    }
+    if (curZ != 0 && z == 0 && (x != 0 || y != 0)) {
+        postTurnUntilMs = millis() + 250;
+    } else if (z != 0) {
+        postTurnUntilMs = 0;
     }
     bool wasMovingStraight = (curX != 0 || curY != 0) && curZ == 0;
     bool nowMovingStraight = (x != 0 || y != 0) && z == 0;
@@ -156,7 +185,7 @@ static void applyUserDrive(int8_t x, int8_t y, int8_t z) {
 
     if (!nowMovingStraight || !headingHoldEnabled || !imuReady) {
         if (z != 0) targetHeadingDeg = headingDeg;
-        sendMotorsRaw(curX, curY, curZ);
+        sendMotorsRaw(curX, curY, computeManualYaw(curZ));
     }
 }
 
@@ -193,9 +222,10 @@ static void calibrateImu() {
     } else {
         upX = 0.0f; upY = 0.0f; upZ = 1.0f;
     }
-    prevAx = avgAx;
-    prevAy = avgAy;
-    prevAz = avgAz;
+    emaHx = 0.0f;
+    emaHy = 0.0f;
+    emaHz = 0.0f;
+    postTurnUntilMs = 0;
 
     headingDeg = 0.0f;
     targetHeadingDeg = 0.0f;
@@ -245,22 +275,27 @@ static void updateImuAndControl() {
     pitchDeg = atan2f(ax, vert) * 57.2957795f;
     rollDeg  = atan2f(ay, vert) * 57.2957795f;
 
-    // Impact jerk magnitude
-    float jerk = sqrtf((ax - prevAx) * (ax - prevAx) +
-                       (ay - prevAy) * (ay - prevAy) +
-                       (az - prevAz) * (az - prevAz));
-    prevAx = ax; prevAy = ay; prevAz = az;
+    // Horizontal impact impulse (removes vertical floor-chatter along calibrated 'up')
+    float aVert = ax * upX + ay * upY + az * upZ;
+    float hx = ax - aVert * upX;
+    float hy = ay - aVert * upY;
+    float hz = az - aVert * upZ;
+    float horizImpulse = sqrtf((hx - emaHx) * (hx - emaHx) +
+                               (hy - emaHy) * (hy - emaHy) +
+                               (hz - emaHz) * (hz - emaHz));
+    emaHx += 0.25f * (hx - emaHx);
+    emaHy += 0.25f * (hy - emaHy);
+    emaHz += 0.25f * (hz - emaHz);
 
     // Tilt / Collision Safety Stop
     static uint32_t tiltStartMs = 0;
-    bool isMoving = (curX != 0 || curY != 0 || curZ != 0 || autoTurnActive);
     if (safetyEnabled && !safetyTripped) {
         // Real tip-over has sustained tilt > TILT_LIMIT_DEG with |accel| near 1g
         // (ignores brief centripetal acceleration spikes during fast spins)
-        bool realTilt = (tiltDeg > TILT_LIMIT_DEG) && (amag > 0.65f && amag < 1.35f);
+        bool realTilt = (tiltDeg > TILT_LIMIT_DEG) && (amag > 0.75f && amag < 1.25f);
         if (realTilt) {
             if (tiltStartMs == 0) tiltStartMs = nowMs;
-            if (nowMs - tiltStartMs >= 200) {
+            if (nowMs - tiltStartMs >= 250) {
                 tiltStartMs = 0;
                 safetyTripped = true;
                 safetyReason = "TILT";
@@ -271,11 +306,12 @@ static void updateImuAndControl() {
         } else {
             tiltStartMs = 0;
         }
-        if (isMoving && !autoTurnActive && jerk > IMPACT_JERK_G) {
+        if ((curX != 0 || curY != 0) && !autoTurnActive &&
+            (nowMs - lastCmdStepMs) > 120 && horizImpulse > ROBOT_IMPACT_G) {
             safetyTripped = true;
             safetyReason = "IMPACT";
             emergencyStop(false);
-            Serial.printf("[SAFETY] Impact stop triggered (jerk=%.2fg)\n", jerk);
+            Serial.printf("[SAFETY] Impact stop triggered (imp=%.2fg)\n", horizImpulse);
             return;
         }
     } else {
@@ -345,15 +381,27 @@ static void updateImuAndControl() {
 
     // Heading Hold while driving straight/strafing (curZ == 0)
     if (headingHoldEnabled && (curX != 0 || curY != 0) && curZ == 0) {
-        float err = wrap180(targetHeadingDeg - headingDeg);
-        float zCorr = 0.0f;
-        if (fabsf(err) > 1.0f) {
-            zCorr = err * 1.5f - yawRateCW * 0.08f;
-            if (zCorr > 35.0f) zCorr = 35.0f;
-            if (zCorr < -35.0f) zCorr = -35.0f;
+        if (postTurnUntilMs != 0) {
+            targetHeadingDeg = headingDeg;
+            if (nowMs >= postTurnUntilMs || fabsf(yawRateCW) < 25.0f) {
+                postTurnUntilMs = 0;
+            }
+            sendMotorsRaw(curX, curY, 0);
+        } else {
+            float err = wrap180(targetHeadingDeg - headingDeg);
+            float zCorr = 0.0f;
+            if (fabsf(err) > 1.5f) {
+                zCorr = err * ROBOT_HH_KP - yawRateCW * ROBOT_HH_KD;
+                if (zCorr > ROBOT_HH_MAX_Z) zCorr = ROBOT_HH_MAX_Z;
+                if (zCorr < -ROBOT_HH_MAX_Z) zCorr = -ROBOT_HH_MAX_Z;
+            }
+            sendMotorsRaw(curX, curY, clampSpeed(static_cast<int>(roundf(zCorr))));
         }
-        sendMotorsRaw(curX, curY, clampSpeed(static_cast<int>(roundf(zCorr))));
-    } else if (curX == 0 && curY == 0 && curZ == 0) {
+    } else if (curZ != 0) {
+        targetHeadingDeg = headingDeg;
+        sendMotorsRaw(curX, curY, computeManualYaw(curZ));
+    } else {
+        postTurnUntilMs = 0;
         targetHeadingDeg = headingDeg;
     }
 }
@@ -389,6 +437,10 @@ static void syncCustomStm32() {
             robotReadReg8(STM32_REG_VCOMP, &tuneVcomp);
             robotReadReg8(STM32_REG_VNOM, &tuneVnom20x);
             robotReadReg8(STM32_REG_ADC_FILT, &tuneAdcFilt);
+            if (ROBOT_DEFAULT_SLEW < 100 && tuneSlew == 100) {
+                tuneSlew = ROBOT_DEFAULT_SLEW;
+                robotWriteReg8(STM32_REG_SLEW, tuneSlew);
+            }
             tuneInitialized = true;
         } else {
             robotWriteReg8(STM32_REG_BRAKE, tuneBrake);

@@ -119,14 +119,15 @@ static void calibrateSticks() {
     }
 }
 
-static int8_t mapAxis(uint16_t raw, uint16_t center, int8_t sign, uint8_t scalePct) {
+static int8_t mapAxis(uint16_t raw, uint16_t center, int8_t sign, uint8_t scalePct, float expo = 0.0f) {
     int32_t delta = ((int32_t)raw - (int32_t)center) * sign;
     const int32_t deadband = 130;
     const int32_t fullSpan = 1600; // Hall sticks reach ~±1600..1800 rather than full ±2048
     if (abs(delta) <= deadband) return 0;
     float norm = (float)(abs(delta) - deadband) / (float)(fullSpan - deadband);
     if (norm > 1.0f) norm = 1.0f;
-    int val = (int)lroundf(norm * (float)scalePct);
+    float curved = (1.0f - expo) * norm + expo * norm * norm;
+    int val = (int)lroundf(curved * (float)scalePct);
     if (delta < 0) val = -val;
     if (val > 100) val = 100;
     if (val < -100) val = -100;
@@ -486,11 +487,13 @@ void loop() {
         }
         for (uint8_t i = 0; i < 4; i++) btnPrev[i] = btnRaw[i];
 
-        uint8_t cap = speedCaps[speedCapIdx];
-        uint8_t zCap = (cap <= 30) ? cap : (uint8_t)lroundf(cap * ((activeTarget == RC_TARGET_BUGC2) ? 0.65f : 0.85f));
-        outX = mapAxis(rawLX, centerLX,  1, cap);
-        outY = mapAxis(rawLY, centerLY, -1, cap);
-        outZ = mapAxis(rawRX, centerRX,  1, zCap);
+        static const uint8_t bugcZCaps[3]   = {14, 22, 32};
+        static const uint8_t rovercZCaps[3] = {18, 42, 75};
+        uint8_t cap  = speedCaps[speedCapIdx];
+        uint8_t zCap = (activeTarget == RC_TARGET_BUGC2) ? bugcZCaps[speedCapIdx] : rovercZCaps[speedCapIdx];
+        outX = mapAxis(rawLX, centerLX,  1, cap,  0.35f);
+        outY = mapAxis(rawLY, centerLY, -1, cap,  0.35f);
+        outZ = mapAxis(rawRX, centerRX,  1, zCap, 0.65f);
 
         RcCmdPacket cmd = {};
         cmd.magic = RC_MAGIC;

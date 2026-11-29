@@ -420,7 +420,8 @@ const char WEB_UI_HTML[] PROGMEM = R"rawliteral(
   });
 
   function steerMax() {
-    return Math.round(parseInt(maxSpeedEl.value, 10) * (isBugC ? 0.6 : 0.8));
+    const v = parseInt(maxSpeedEl.value, 10);
+    return isBugC ? Math.min(36, Math.round(v * 0.45)) : Math.round(v * 0.8);
   }
 
   function getJoyRadius() {
