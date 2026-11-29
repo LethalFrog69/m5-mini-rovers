@@ -14,14 +14,19 @@
   static constexpr uint8_t ROBOT_STM32_BOARD_ID = 0x42; // 'B'
   static constexpr float ROBOT_TURN_MAX_CMD = 28.0f;
   static constexpr float ROBOT_TURN_MIN_CMD = 13.0f;
-  static constexpr float ROBOT_IMPACT_G = 2.8f;
-  static constexpr float ROBOT_HH_KP = 0.85f;
-  static constexpr float ROBOT_HH_KD = 0.06f;
-  static constexpr float ROBOT_HH_MAX_Z = 18.0f;
+  static constexpr float ROBOT_TURN_KD = 0.15f;
+  static constexpr float ROBOT_TURN_TOL_DEG = 2.5f;
+  static constexpr float ROBOT_IMPACT_G = 2.6f;
+  static constexpr float ROBOT_HH_KP = 2.00f;
+  static constexpr float ROBOT_HH_KI = 5.00f;
+  static constexpr float ROBOT_HH_KD = 0.14f;
+  static constexpr float ROBOT_HH_MAX_Z = 40.0f;
+  static constexpr float ROBOT_HH_MAX_I = 26.0f;
   static constexpr float ROBOT_MANUAL_YAW_RATE_PER_Z = 4.0f;
   static constexpr float ROBOT_MANUAL_YAW_MAX_DPS = 160.0f;
   static constexpr float ROBOT_MANUAL_YAW_DAMP = 0.22f;
   static constexpr uint8_t ROBOT_DEFAULT_SLEW = 15;
+  static constexpr uint8_t ROBOT_DEFAULT_BRAKE = 1;
 
   static M5HatBugC bugc;
 
@@ -36,19 +41,22 @@
   }
 
   static inline void robotSetSpeed(int8_t x, int8_t y, int8_t z) {
-      // Scale translation when rotating so combined motor speeds stay balanced
-      int sx = x, sy = y, sz = z;
-      if (sz != 0) {
-          sx = sx * (100 - abs(sz)) / 100;
-          sy = sy * (100 - abs(sz)) / 100;
-      }
       // Matches M5HatBugC::move() polarity:
       // Forward (+y): (+, -, +, -), Right (+x): (+, +, -, -), CW (+z): (+, +, +, +)
-      int8_t m0 = _halClamp( sy + sx + sz);
-      int8_t m1 = _halClamp(-sy + sx + sz);
-      int8_t m2 = _halClamp( sy - sx + sz);
-      int8_t m3 = _halClamp(-sy - sx + sz);
-      bugc.setAllMotorSpeed(m0, m1, m2, m3);
+      int m0 =  (int)y + (int)x + (int)z;
+      int m1 = -(int)y + (int)x + (int)z;
+      int m2 =  (int)y - (int)x + (int)z;
+      int m3 = -(int)y - (int)x + (int)z;
+      // Only desaturate when a motor actually exceeds 100%, so slower wheels aren't
+      // attenuated below stiction during combined slide + heading-hold correction.
+      int maxMag = max(max(abs(m0), abs(m1)), max(abs(m2), abs(m3)));
+      if (maxMag > 100) {
+          m0 = m0 * 100 / maxMag;
+          m1 = m1 * 100 / maxMag;
+          m2 = m2 * 100 / maxMag;
+          m3 = m3 * 100 / maxMag;
+      }
+      bugc.setAllMotorSpeed(_halClamp(m0), _halClamp(m1), _halClamp(m2), _halClamp(m3));
   }
 
   static inline void robotSetServo(uint8_t, uint8_t) {}
@@ -89,14 +97,19 @@
   static constexpr uint8_t ROBOT_STM32_BOARD_ID = 0x52; // 'R'
   static constexpr float ROBOT_TURN_MAX_CMD = 42.0f;
   static constexpr float ROBOT_TURN_MIN_CMD = 17.0f;
-  static constexpr float ROBOT_IMPACT_G = 2.2f;
-  static constexpr float ROBOT_HH_KP = 1.3f;
-  static constexpr float ROBOT_HH_KD = 0.08f;
-  static constexpr float ROBOT_HH_MAX_Z = 30.0f;
+  static constexpr float ROBOT_TURN_KD = 0.10f;
+  static constexpr float ROBOT_TURN_TOL_DEG = 3.0f;
+  static constexpr float ROBOT_IMPACT_G = 2.4f;
+  static constexpr float ROBOT_HH_KP = 1.40f;
+  static constexpr float ROBOT_HH_KI = 1.20f;
+  static constexpr float ROBOT_HH_KD = 0.09f;
+  static constexpr float ROBOT_HH_MAX_Z = 32.0f;
+  static constexpr float ROBOT_HH_MAX_I = 14.0f;
   static constexpr float ROBOT_MANUAL_YAW_RATE_PER_Z = 0.0f;
   static constexpr float ROBOT_MANUAL_YAW_MAX_DPS = 0.0f;
   static constexpr float ROBOT_MANUAL_YAW_DAMP = 0.0f;
-  static constexpr uint8_t ROBOT_DEFAULT_SLEW = 100;
+  static constexpr uint8_t ROBOT_DEFAULT_SLEW = 20;
+  static constexpr uint8_t ROBOT_DEFAULT_BRAKE = 1;
 
   static M5_RoverC roverc;
 
